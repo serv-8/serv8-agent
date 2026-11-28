@@ -25,6 +25,9 @@ pub mod domain;
 /// HTTP handlers.
 pub mod handlers;
 /// OpenAPI spec assembly.
+/// The parked-gate surface and the owner-validity check.
+pub mod notify;
+/// OpenAPI spec assembly.
 pub mod openapi;
 /// Owner validation against the identity plane.
 pub mod owner;
