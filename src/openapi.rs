@@ -19,6 +19,7 @@ use utoipa::OpenApi;
     ),
     paths(
         crate::handlers::health,
+        crate::status::operational_status,
         crate::admin::render_page,
         crate::handlers::list_processes,
         crate::handlers::create_process,
@@ -42,6 +43,7 @@ use utoipa::OpenApi;
         crate::handlers::decide_gate
     ),
     components(schemas(
+        crate::status::OperationalStatus,
         crate::notify::CoverageRow,
         crate::notify::CoverageReport,
         crate::notify::ParkedGate,
@@ -63,6 +65,7 @@ use utoipa::OpenApi;
     )),
     tags(
         (name = "health", description = "Liveness"),
+        (name = "status", description = "Operational lags"),
         (name = "processes", description = "Process ownership"),
         (name = "bindings", description = "Agent bindings and the autonomy ladder"),
         (name = "gate", description = "Gate evaluation and the decision ledger"),

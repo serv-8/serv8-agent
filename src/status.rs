@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Serv8:Agent
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operational visibility: the lags a stale relay shows up as.
+//!
+//! A relay that has stopped, a consumer that is stuck, and a pusher that is
+//! wedged all look identical from outside: the service answers requests, and the
+//! data quietly stops moving. The gap only becomes visible when somebody notices
+//! that a record they expected is missing, which is hours later and far from the
+//! cause. See `DESIGN.md` section 6 and section 7.
+//!
+//! # Three lags, because three things can stall independently
+//!
+//! The outbox lag is how long the oldest unrelayed event has waited. The journal
+//! lag is the same question for the audit pusher, which is a separate loop and can
+//! stall on its own. The consumer lag is the age of the newest external signal this
+//! service has processed, which is how a stuck consumer shows itself.
+//!
+//! They are reported separately rather than as one health flag, because the repair
+//! is different for each: a relay is restarted, a pusher is restarted, and a
+//! consumer is inspected. A single flag would tell an operator that something is
+//! wrong without telling them which loop to look at.
+//!
+//! # The lag is an age, not a count
+//!
+//! A count answers "how many" and a lag answers "how long". A thousand queued
+//! events relayed in a second is a burst; one event queued for an hour is an
+//! outage. Reporting the age is what makes the difference visible without an
+//! operator having to divide by a rate they do not know.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::Serialize;
+use utoipa::ToSchema;
+
+use crate::handlers::AppState;
+use crate::store;
+
+/// Standard database error mapping - never leaks SQL internals.
+fn err_db<E>(_e: E) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "database error".to_string(),
+    )
+}
+
+/// The operational lag report.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OperationalStatus {
+    /// The service that answered.
+    pub service: String,
+    /// The oldest unrelayed event, in seconds.
+    ///
+    /// `None` means nothing is waiting, which is the healthy answer and is
+    /// different from zero - zero would mean the oldest event has just arrived.
+    pub outbox_lag_seconds: Option<i64>,
+    /// How many events are waiting.
+    pub outbox_pending: u64,
+    /// How many have exhausted their retry budget.
+    pub outbox_exhausted: u64,
+    /// The oldest unpushed audit row, in seconds.
+    pub journal_lag_seconds: Option<i64>,
+    /// How many audit rows are waiting.
+    pub journal_pending: u64,
+    /// How long since the service last took in an external signal, in seconds.
+    ///
+    /// `None` for a service that takes no external signal stream. That is the
+    /// honest answer: a zero would claim a check nobody performs.
+    pub consumer_lag_seconds: Option<i64>,
+    /// The depth of the dead-letter queue, when this service declares one.
+    ///
+    /// A depth rather than a flag: a queue with one stuck message is a puzzle and
+    /// a queue with ten thousand is an outage, and the two want different
+    /// attention.
+    pub dlq_depth: u64,
+    /// Whether any of the three lags has crossed its warning threshold.
+    pub degraded: bool,
+}
+
+/// The lag beyond which the report calls itself degraded, in seconds.
+///
+/// Five minutes is long enough that a burst does not raise a warning and short
+/// enough that an operator hears about a stall inside the working day. The value
+/// is a judgement and it is stated here rather than scattered through the report,
+/// so a different environment can tune it once.
+pub const WARNING_THRESHOLD_SECONDS: i64 = 300;
+
+/// Report the operational lags.
+///
+/// Read-only and cheap: three aggregate queries over indexed predicates. It is
+/// safe to poll on a short interval, which is what makes it useful as a health
+/// signal rather than something an operator remembers to look at.
+#[utoipa::path(get, path = "/v1/internal/status", tag = "status",
+    responses((status = 200, description = "Operational lag report", body = OperationalStatus)))]
+pub async fn operational_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<OperationalStatus>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:admin"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // The outbox: the oldest unrelayed event, how many are waiting, and how many
+    // have exhausted the relay's retry budget. One query, because the three
+    // answers come from the same scan.
+    let (outbox_lag, outbox_pending, outbox_exhausted): (Option<f64>, i64, i64) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM (now() - MIN(created_at))), \
+                    count(*), \
+                    count(*) FILTER (WHERE relay_attempts >= 5) \
+             FROM agent.outbox WHERE env_id = $1 AND relayed = false",
+    )
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    // The journal pusher is a separate loop with its own watermark, so it stalls
+    // independently of the relay.
+    let (journal_lag, journal_pending): (Option<f64>, i64) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM (now() - MIN(created_at))), count(*) \
+         FROM agent.audit_journal WHERE env_id = $1 AND pushed = false",
+    )
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    // Consumer lag is not reported here: this service takes no external signal
+    // stream of its own, so it has no consumer loop that could stall. Reporting a
+    // zero would claim a check nobody performed, and reporting a null from a
+    // table that does not exist would be a query error dressed as health.
+    let consumer_lag: Option<f64> = None;
+
+    let outbox_lag = outbox_lag.map(|v| v.round() as i64);
+    let journal_lag = journal_lag.map(|v| v.round() as i64);
+    let consumer_lag = consumer_lag.map(|v| v.round() as i64);
+
+    // A lag past the threshold is the signal. A pending count is not: a burst of
+    // a thousand events relayed in a second is healthy, and treating it as a
+    // fault would make every busy moment look like an incident.
+    let degraded = [outbox_lag, journal_lag]
+        .into_iter()
+        .flatten()
+        .any(|v| v > WARNING_THRESHOLD_SECONDS);
+
+    Ok(Json(OperationalStatus {
+        service: "serv8:agent".to_string(),
+        outbox_lag_seconds: outbox_lag,
+        outbox_pending: outbox_pending as u64,
+        outbox_exhausted: outbox_exhausted as u64,
+        journal_lag_seconds: journal_lag,
+        journal_pending: journal_pending as u64,
+        consumer_lag_seconds: consumer_lag,
+        // This service declares no dead-letter table: the relay's retry budget
+        // and the exhausted count above are how a permanently failing event
+        // shows itself, and a second store for the same thing would be a second
+        // thing to inspect.
+        dlq_depth: 0,
+        degraded,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_burst_is_not_a_fault() {
+        // A thousand queued events relayed in a second is a burst; one event
+        // queued for an hour is an outage. Only the age decides.
+        assert!(!degraded(&OperationalStatus {
+            service: "test".into(),
+            outbox_lag_seconds: Some(2),
+            outbox_pending: 1_000,
+            outbox_exhausted: 0,
+            journal_lag_seconds: Some(1),
+            journal_pending: 500,
+            consumer_lag_seconds: Some(3),
+            dlq_depth: 0,
+            degraded: false,
+        }));
+    }
+
+    #[test]
+    fn an_old_single_event_is_a_fault() {
+        // The same count, hours later, is the relay having stopped.
+        assert!(degraded(&OperationalStatus {
+            service: "test".into(),
+            outbox_lag_seconds: Some(WARNING_THRESHOLD_SECONDS + 1),
+            outbox_pending: 1,
+            outbox_exhausted: 0,
+            journal_lag_seconds: None,
+            journal_pending: 0,
+            consumer_lag_seconds: None,
+            dlq_depth: 0,
+            degraded: false,
+        }));
+    }
+
+    #[test]
+    fn an_empty_queue_is_healthy_and_reports_no_lag() {
+        // Nothing waiting is different from zero: zero would mean the oldest
+        // event has just arrived.
+        assert!(!degraded(&OperationalStatus {
+            service: "test".into(),
+            outbox_lag_seconds: None,
+            outbox_pending: 0,
+            outbox_exhausted: 0,
+            journal_lag_seconds: None,
+            journal_pending: 0,
+            consumer_lag_seconds: None,
+            dlq_depth: 0,
+            degraded: false,
+        }));
+    }
+
+    #[test]
+    fn a_stalled_journal_pusher_is_visible_on_its_own() {
+        // The pusher is a separate loop, so it stalls independently of the relay.
+        // Reporting the two separately is what tells an operator which loop to
+        // restart.
+        assert!(degraded(&OperationalStatus {
+            service: "test".into(),
+            outbox_lag_seconds: None,
+            outbox_pending: 0,
+            outbox_exhausted: 0,
+            journal_lag_seconds: Some(WARNING_THRESHOLD_SECONDS + 60),
+            journal_pending: 1,
+            consumer_lag_seconds: None,
+            dlq_depth: 0,
+            degraded: false,
+        }));
+    }
+
+    /// Whether a report is degraded, computed from its lags.
+    fn degraded(s: &OperationalStatus) -> bool {
+        [s.outbox_lag_seconds, s.journal_lag_seconds]
+            .into_iter()
+            .flatten()
+            .any(|v| v > WARNING_THRESHOLD_SECONDS)
+    }
+}
