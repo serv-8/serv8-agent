@@ -1,0 +1,1974 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Serv8:Agent",
+    "description": "Governance for the serv8 vertical: the fourteen process owners, the agent bindings and their autonomy ladder, and the gate ledger every domain service consults.",
+    "license": {
+      "name": "Apache-2.0"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/admin/ui/{page}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Render one page definition.",
+        "description": "An unknown route is a 404 rather than a blank page, because Dash builds its\nsidebar from the same list and a route that is not in it is a bug rather than a\nuser gesture.",
+        "operationId": "render_page",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "path",
+            "description": "Page route",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The page definition"
+          },
+          "404": {
+            "description": "No such page"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:admin": []
+          }
+        ]
+      }
+    },
+    "/v1/audit/correlation/{correlation_id}": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "Reconstruct one correlation's history.",
+        "description": "Joins the gate ledger to the audit journal on the correlation id, which is the\nidentifier the platform propagates from the originating request. Without it the\njournal holds the decisions and the platform holds the runs, and nothing\nconnects the two - so an agent's change could be described but not explained.\n\nThe answer is environment-scoped like everything else here: one correlation id\nused in two environments produces two trails, which is correct, because the two\nrequests were two requests.",
+        "operationId": "correlation_trail",
+        "parameters": [
+          {
+            "name": "correlation_id",
+            "in": "path",
+            "description": "The correlation id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The reconstructed trail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CorrelationTrail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was recorded under this correlation id"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:owner:read": []
+          }
+        ]
+      }
+    },
+    "/v1/bindings": {
+      "get": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "List bindings.",
+        "description": "# Errors\n\nPropagates a database failure and the authorization verdict.",
+        "operationId": "list_bindings",
+        "responses": {
+          "200": {
+            "description": "Bindings"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:read": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "Create a binding.",
+        "description": "The binding is always created at `shadow`. Promotion is a separate,\nevidenced, owner-decided action; there is no create-time autonomy and no\ndefault above shadow (`DESIGN.md` section 8 invariant 10).",
+        "operationId": "create_binding",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Binding created at shadow"
+          },
+          "422": {
+            "description": "The process has no owner"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:write": []
+          }
+        ]
+      }
+    },
+    "/v1/bindings/resolve": {
+      "get": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "Resolve an agent's binding for this environment.",
+        "description": "The domain services call this before a gated write and cache the answer.\nA missing binding is a `404` here and a denial at the caller; it is never a\ndefault.",
+        "operationId": "resolve_binding",
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Agent name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The binding"
+          },
+          "404": {
+            "description": "No binding for this agent"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:internal:resolve": []
+          }
+        ]
+      }
+    },
+    "/v1/bindings/{id}/demote": {
+      "post": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "Demote a binding any number of steps.",
+        "operationId": "demote_binding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Binding id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Demoted"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:demote": []
+          }
+        ]
+      }
+    },
+    "/v1/bindings/{id}/promote": {
+      "post": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "Promote a binding one step.",
+        "operationId": "promote_binding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Binding id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Promoted"
+          },
+          "422": {
+            "description": "Illegal transition or missing evidence"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:promote": []
+          }
+        ]
+      }
+    },
+    "/v1/bindings/{id}/suspend": {
+      "post": {
+        "tags": [
+          "bindings"
+        ],
+        "summary": "Suspend a binding. Every write from the agent is refused until reinstated.",
+        "operationId": "suspend_binding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Binding id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Suspended"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:suspend": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/decisions": {
+      "get": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Read the gate ledger.",
+        "operationId": "list_gate_decisions",
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Filter to one agent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, capped at 500",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Gate decisions, newest first"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:read": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/decisions/{id}/claim": {
+      "post": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Claim a parked gate for this caller.",
+        "description": "The claim carries a timeout, so an abandoned claim returns the gate to the\nqueue rather than stranding a decision.",
+        "operationId": "claim_gate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Gate decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Claimed"
+          },
+          "409": {
+            "description": "Already claimed, decided, or not parked"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:decide": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/decisions/{id}/decide": {
+      "post": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Decide a parked gate.",
+        "description": "Only one person can move a gate to decided: the conditional update refuses a\nsecond decision rather than overwriting the first. A delegatee may decide\nwhile their delegation stands.",
+        "operationId": "decide_gate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Gate decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Decided"
+          },
+          "403": {
+            "description": "Not the claimer or an unexpired delegatee"
+          },
+          "409": {
+            "description": "Already decided"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:decide": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/decisions/{id}/delegate": {
+      "post": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Delegate a claimed gate to another eligible person.",
+        "description": "Delegation is bounded: it expires and returns the gate to the queue, so a\ndelegatee who also becomes unavailable does not strand it.",
+        "operationId": "delegate_gate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Gate decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DelegateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Delegated"
+          },
+          "403": {
+            "description": "Only the claimer may delegate"
+          },
+          "409": {
+            "description": "Not claimed or already decided"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:decide": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/decisions/{id}/suspend": {
+      "post": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Suspend a parked gate.",
+        "description": "A suspended gate does not count toward the approval turnaround KPI, because\nnobody can act on it. The reason is mandatory so a paused decision is\nexplicable later.",
+        "operationId": "suspend_gate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Gate decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuspendGateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Suspended"
+          },
+          "409": {
+            "description": "Already decided"
+          },
+          "422": {
+            "description": "No reason given"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:decide": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/evaluate": {
+      "post": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Evaluate a gate and record the verdict.",
+        "description": "Every call produces exactly one ledger row, whether it allowed, parked or\ndenied. A park carries the decision id the approval will apply to.",
+        "operationId": "evaluate_gate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GateRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The verdict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateVerdictBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No binding or no owner: the write is refused"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:internal:gate": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/parked": {
+      "get": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "List the parked gates waiting for a decision.",
+        "description": "Ordered by deadline, not by arrival: the most overdue decision is the one that\nhas been blocking an agent the longest, and a queue ordered by arrival buries\nit under newer work that has not yet become urgent.",
+        "operationId": "list_parked",
+        "parameters": [
+          {
+            "name": "claimed_by",
+            "in": "query",
+            "description": "Restrict to one claimer",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "overdue_only",
+            "in": "query",
+            "description": "Overdue only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, clamped",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Parked gates, most overdue first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ParkedGate"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:read": []
+          }
+        ]
+      }
+    },
+    "/v1/gate/parked/summary": {
+      "get": {
+        "tags": [
+          "gate"
+        ],
+        "summary": "Summarise the parked queue.",
+        "operationId": "parked_summary",
+        "responses": {
+          "200": {
+            "description": "Queue summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedSummary"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:gate:read": []
+          }
+        ]
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness probe.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Service is alive"
+          }
+        }
+      }
+    },
+    "/v1/internal/owner-validity": {
+      "post": {
+        "tags": [
+          "owners"
+        ],
+        "summary": "Check every process owner against the identity plane.",
+        "description": "Flags, reports, and does nothing else. No reassignment, no default owner, no\nclearing of the field: a gap that has been quietly filled is a gap nobody\nknows about.",
+        "operationId": "check_owner_validity",
+        "responses": {
+          "200": {
+            "description": "Owner validity report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerValidityResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/internal/status": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "Report the operational lags.",
+        "description": "Read-only and cheap: three aggregate queries over indexed predicates. It is\nsafe to poll on a short interval, which is what makes it useful as a health\nsignal rather than something an operator remembers to look at.",
+        "operationId": "operational_status",
+        "responses": {
+          "200": {
+            "description": "Operational lag report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationalStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/owners": {
+      "get": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Read the owner register, including processes with no owner.",
+        "description": "An ownerless process is returned as such rather than hidden: it is the\ncondition the system refuses to bind an agent against, so the governance\nsurface must show it.",
+        "operationId": "list_owners",
+        "responses": {
+          "200": {
+            "description": "Process owners, with gaps visible"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:owner:read": []
+          }
+        ]
+      }
+    },
+    "/v1/owners/coverage": {
+      "get": {
+        "tags": [
+          "owners"
+        ],
+        "summary": "Report who is accountable for each process.",
+        "description": "The answer is environment-scoped: the caller's tenant context decides which\nprocesses are in scope, and a caller authorized in two environments asks twice.\nFolding the environments into one answer would produce a report that reads as a\ncomplete account of the organisation when it is a complete account of one\ntenant.",
+        "operationId": "owner_coverage",
+        "responses": {
+          "200": {
+            "description": "Owner coverage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverageReport"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:owner:read": []
+          }
+        ]
+      }
+    },
+    "/v1/owners/coverage/fan-out": {
+      "post": {
+        "tags": [
+          "owners"
+        ],
+        "summary": "Read the same governance facts from several environments.",
+        "description": "Each environment is read in its own tenant context, one at a time, and each is\nauthorized separately. The alternative - one query over several environments -\nwould need a policy that admits rows from environments the caller does not\nhold, which is the relaxation the whole row-level design exists to avoid.\n\nA caller authorized in two of three environments sees two rows and one refusal.\nThe refusal is in the answer rather than omitted: an environment that silently\nvanished reads as one that does not exist.",
+        "operationId": "coverage_fan_out",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FanOutBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One row per requested environment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FanOutReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An environment identifier is malformed, or too many were named"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:owner:read": []
+          }
+        ]
+      }
+    },
+    "/v1/processes": {
+      "get": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "List every process with its owner.",
+        "description": "A process with no owner is returned as such rather than being hidden: the\ngovernance surface must show an ownerless process, because that is the\ncondition the system refuses to bind an agent against.",
+        "operationId": "list_processes",
+        "responses": {
+          "200": {
+            "description": "Processes with owners"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:process:read": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Register a process.",
+        "description": "The fourteen FitSM codes ship as seeds; this endpoint exists for a tenant's\nown sub-processes. A child process inherits its parent's owner when it declares\nnone, so grouping work under one accountable person needs no repeated\nassignment.",
+        "operationId": "create_process",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProcessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Registered"
+          },
+          "409": {
+            "description": "The code is already in use"
+          },
+          "422": {
+            "description": "The parent process does not exist"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:process:write": []
+          }
+        ]
+      }
+    },
+    "/v1/processes/{id}/owner": {
+      "put": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Assign a process owner.",
+        "description": "An owner must be a person. A subject that authenticates only as a machine\nworkload is refused, because an agent is never a process owner\n(`DESIGN.md` section 8 invariant 2).",
+        "operationId": "set_owner",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Process id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetOwnerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Owner recorded"
+          },
+          "400": {
+            "description": "The subject is not a person"
+          },
+          "404": {
+            "description": "No such process"
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:owner:write": []
+          }
+        ]
+      }
+    },
+    "/v1/validate/binding": {
+      "post": {
+        "tags": [
+          "validation"
+        ],
+        "summary": "Check a binding composition before it is submitted.",
+        "operationId": "validate_binding",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindingCompositionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The projection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BindingProjection"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "serv8:agent:binding:read": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "BindingCompositionBody": {
+        "type": "object",
+        "description": "The body for a binding composition check.",
+        "required": [
+          "process_id",
+          "autonomy"
+        ],
+        "properties": {
+          "autonomy": {
+            "type": "string",
+            "description": "The autonomy level the binding would start at."
+          },
+          "confidence_threshold_bp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The confidence threshold in basis points. `None` means no threshold, which\nis legal but parks every run with no recorded confidence."
+          },
+          "gated_risk_classes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The risk classes the binding would gate."
+          },
+          "process_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The process the agent would be bound to."
+          },
+          "spend_threshold": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The spend threshold, as a decimal string."
+          }
+        }
+      },
+      "BindingProblem": {
+        "type": "object",
+        "description": "One problem a binding composition has.",
+        "required": [
+          "field",
+          "problem"
+        ],
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "The field at fault."
+          },
+          "problem": {
+            "type": "string",
+            "description": "What is wrong."
+          }
+        }
+      },
+      "BindingProjection": {
+        "type": "object",
+        "description": "The projection an operator reads.",
+        "required": [
+          "problems",
+          "acceptable"
+        ],
+        "properties": {
+          "acceptable": {
+            "type": "boolean",
+            "description": "Whether the composition may be submitted."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BindingProblem"
+            },
+            "description": "The problems found. Empty when the composition would be accepted."
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BindingSummary",
+                "description": "What the binding would do, once valid."
+              }
+            ]
+          }
+        }
+      },
+      "BindingSummary": {
+        "type": "object",
+        "description": "What a valid binding would do.",
+        "required": [
+          "may_write",
+          "requires_gate",
+          "owner_sub"
+        ],
+        "properties": {
+          "may_write": {
+            "type": "boolean",
+            "description": "Whether the level permits writing at all."
+          },
+          "owner_sub": {
+            "type": "string",
+            "description": "The process owner's subject, which the composition was checked against."
+          },
+          "requires_gate": {
+            "type": "boolean",
+            "description": "Whether every write still needs a per-action approval."
+          }
+        }
+      },
+      "BindingView": {
+        "type": "object",
+        "description": "A binding as the API exposes it.",
+        "required": [
+          "id",
+          "process_code",
+          "agent_name",
+          "autonomy",
+          "state",
+          "gated_risk_classes"
+        ],
+        "properties": {
+          "agent_name": {
+            "type": "string",
+            "description": "The agent."
+          },
+          "autonomy": {
+            "type": "string",
+            "description": "The autonomy level."
+          },
+          "confidence_threshold_bp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Confidence threshold in basis points."
+          },
+          "gated_risk_classes": {
+            "description": "The gated risk classes."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The binding."
+          },
+          "process_code": {
+            "type": "string",
+            "description": "The process code it belongs to."
+          },
+          "spend_threshold": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Spend threshold."
+          },
+          "state": {
+            "type": "string",
+            "description": "Whether it is in force."
+          }
+        }
+      },
+      "ClaimRequest": {
+        "type": "object",
+        "description": "The body for claiming a parked gate.",
+        "properties": {
+          "candidate_group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The group the decision was offered to. The claimer must be a member."
+          }
+        }
+      },
+      "CorrelationEntry": {
+        "type": "object",
+        "description": "One record in a correlation's history.",
+        "required": [
+          "at",
+          "kind",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "What it was."
+          },
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who asked."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it happened."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`gate_decision`, `autonomy_change` or `audit`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it parked or was denied."
+          },
+          "record_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The record it concerns."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whether the gate allowed, parked or denied it."
+          }
+        }
+      },
+      "CorrelationTrail": {
+        "type": "object",
+        "description": "The reconstructed history of one correlation id.",
+        "required": [
+          "correlation_id",
+          "entries",
+          "has_decision",
+          "records"
+        ],
+        "properties": {
+          "correlation_id": {
+            "type": "string",
+            "description": "The correlation id."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CorrelationEntry"
+            },
+            "description": "The entries, oldest first."
+          },
+          "has_decision": {
+            "type": "boolean",
+            "description": "Whether the trail includes at least one gate decision.\n\nAn agent-originated change must have one. A trail with an audit row and no\ndecision is a change that was recorded but never asked for a verdict, and\nthat is the shape a bypass takes."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The records the correlation touched."
+          }
+        }
+      },
+      "CoverageReport": {
+        "type": "object",
+        "description": "The coverage report: who is accountable for each process.",
+        "required": [
+          "processes",
+          "owned",
+          "unowned",
+          "missing",
+          "without_backup",
+          "identity_reachable"
+        ],
+        "properties": {
+          "identity_reachable": {
+            "type": "boolean",
+            "description": "Whether the identity plane answered, and so whether `missing` means\nanything."
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many name an owner the identity plane no longer knows.",
+            "minimum": 0
+          },
+          "owned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have an owner.",
+            "minimum": 0
+          },
+          "processes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CoverageRow"
+            },
+            "description": "The processes, in code order."
+          },
+          "unowned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have none.",
+            "minimum": 0
+          },
+          "without_backup": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have no backup.",
+            "minimum": 0
+          }
+        }
+      },
+      "CoverageRow": {
+        "type": "object",
+        "description": "One process in the coverage report.",
+        "required": [
+          "process_id",
+          "code",
+          "name",
+          "owner_named",
+          "backup_named"
+        ],
+        "properties": {
+          "backup_named": {
+            "type": "boolean",
+            "description": "Whether a backup is named.\n\nA backup is not required, and its absence is not a gap. It is reported\nbecause a process whose only owner is on holiday is a process nobody can\nbind against that week, and a reader deciding where to add coverage needs\nto see it."
+          },
+          "backup_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The human who covers an absence, when named."
+          },
+          "code": {
+            "type": "string",
+            "description": "Its FitSM code."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its display name."
+          },
+          "owner_missing": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the owner is known to be gone, when the directory was reachable.\n\n`None` means the question was not asked: identity was unreachable, and a\n`false` here would read as a clean answer to a question nobody could put."
+          },
+          "owner_named": {
+            "type": "boolean",
+            "description": "Whether the process has an owner at all."
+          },
+          "owner_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable human, when there is one."
+          },
+          "process_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The process."
+          }
+        }
+      },
+      "CreateBindingRequest": {
+        "type": "object",
+        "description": "The body for creating a binding.",
+        "required": [
+          "process_code",
+          "agent_name"
+        ],
+        "properties": {
+          "agent_name": {
+            "type": "string",
+            "description": "The agent's name on the platform plane."
+          },
+          "confidence_threshold_bp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Confidence threshold in basis points."
+          },
+          "gated_risk_classes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The risk classes that always park."
+          },
+          "process_code": {
+            "type": "string",
+            "description": "The FitSM process code the agent executes."
+          },
+          "spend_threshold": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Spend threshold."
+          }
+        }
+      },
+      "CreateProcessRequest": {
+        "type": "object",
+        "description": "The body for registering a process.",
+        "required": [
+          "code",
+          "name"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The FitSM code, unique per environment."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the process covers."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The parent process, for a tenant-defined sub-process."
+          }
+        }
+      },
+      "DecideRequest": {
+        "type": "object",
+        "description": "The body for deciding a gate.",
+        "required": [
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Whether the action is approved."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A note for the trail."
+          }
+        }
+      },
+      "DelegateRequest": {
+        "type": "object",
+        "description": "The body for delegating a claimed gate.",
+        "required": [
+          "delegated_to"
+        ],
+        "properties": {
+          "delegated_to": {
+            "type": "string",
+            "description": "The person to hand the decision to."
+          },
+          "expires_in_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the delegation stands, in minutes."
+          }
+        }
+      },
+      "EnvironmentCoverage": {
+        "type": "object",
+        "description": "One environment's answer in a fan-out.",
+        "required": [
+          "env_id",
+          "processes",
+          "owned",
+          "unowned",
+          "authorized"
+        ],
+        "properties": {
+          "authorized": {
+            "type": "boolean",
+            "description": "Whether the caller was authorized in this environment.\n\nA refusal is reported as a refusal rather than omitted. An environment\nthat silently vanished from the answer reads as one that does not exist,\nand the caller learns nothing about why."
+          },
+          "env_id": {
+            "type": "string",
+            "description": "The environment this row describes.\n\nNamed on every row rather than once at the top, because a merged list is\nthe shape a reader will copy into a report and then lose the header of."
+          },
+          "owned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have an owner.",
+            "minimum": 0
+          },
+          "processes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many processes it has.",
+            "minimum": 0
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the caller was not authorized, when it was not."
+          },
+          "unowned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have none.",
+            "minimum": 0
+          }
+        }
+      },
+      "FanOutBody": {
+        "type": "object",
+        "description": "The body for a fan-out read.",
+        "required": [
+          "env_ids"
+        ],
+        "properties": {
+          "env_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The environments to read.\n\nNamed by the caller rather than discovered, because discovery would be a\nsecond authorization path: the caller names an environment, and each one\nis authorized on its own merits by rebinding the tenant context for it."
+          }
+        }
+      },
+      "FanOutReport": {
+        "type": "object",
+        "description": "The fan-out answer.",
+        "required": [
+          "environments",
+          "answered",
+          "refused"
+        ],
+        "properties": {
+          "answered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many were authorized and answered.",
+            "minimum": 0
+          },
+          "environments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentCoverage"
+            },
+            "description": "One row per requested environment."
+          },
+          "refused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many were refused.",
+            "minimum": 0
+          }
+        }
+      },
+      "GateRequestBody": {
+        "type": "object",
+        "description": "The gate evaluation request as the API accepts it.\n\nThis mirrors `serv8::agent::contracts::GateRequest` on the wire. The\nseparate type exists so the OpenAPI document is generated from a local\nschema without making the shared contracts crate depend on the documentation\nlibrary.",
+        "required": [
+          "agent_name",
+          "action",
+          "risk_class",
+          "record_ref",
+          "idempotency_key"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "The domain action, for the ledger."
+          },
+          "agent_name": {
+            "type": "string",
+            "description": "The agent asking."
+          },
+          "confidence_bp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The run's recorded confidence in basis points. Absent parks.",
+            "minimum": 0
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The correlation id of the request that produced this evaluation.\n\nCarried so an agent-originated change can be joined back to the platform\nrun and the tool call that asked for it."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Idempotency key, derived from the run and tool call."
+          },
+          "record_ref": {
+            "type": "string",
+            "description": "The record the action targets."
+          },
+          "risk_class": {
+            "type": "string",
+            "description": "The risk class the owning service assigned to the action."
+          },
+          "spend_amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The spend this action commits, when it commits any."
+          }
+        }
+      },
+      "GateVerdictBody": {
+        "type": "object",
+        "description": "The gate verdict as the API returns it.",
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "gate_decision_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The decision record a parked approval will apply to."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which bound tripped, for a park."
+          },
+          "result": {
+            "type": "string",
+            "description": "`allow`, `park` or `deny`."
+          }
+        }
+      },
+      "OperationalStatus": {
+        "type": "object",
+        "description": "The operational lag report.",
+        "required": [
+          "service",
+          "outbox_pending",
+          "outbox_exhausted",
+          "journal_pending",
+          "dlq_depth",
+          "degraded"
+        ],
+        "properties": {
+          "consumer_lag_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long since the service last took in an external signal, in seconds.\n\n`None` for a service that takes no external signal stream. That is the\nhonest answer: a zero would claim a check nobody performs."
+          },
+          "degraded": {
+            "type": "boolean",
+            "description": "Whether any of the three lags has crossed its warning threshold."
+          },
+          "dlq_depth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The depth of the dead-letter queue, when this service declares one.\n\nA depth rather than a flag: a queue with one stuck message is a puzzle and\na queue with ten thousand is an outage, and the two want different\nattention.",
+            "minimum": 0
+          },
+          "journal_lag_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The oldest unpushed audit row, in seconds."
+          },
+          "journal_pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many audit rows are waiting.",
+            "minimum": 0
+          },
+          "outbox_exhausted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many have exhausted their retry budget.",
+            "minimum": 0
+          },
+          "outbox_lag_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The oldest unrelayed event, in seconds.\n\n`None` means nothing is waiting, which is the healthy answer and is\ndifferent from zero - zero would mean the oldest event has just arrived."
+          },
+          "outbox_pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many events are waiting.",
+            "minimum": 0
+          },
+          "service": {
+            "type": "string",
+            "description": "The service that answered."
+          }
+        }
+      },
+      "OwnerGap": {
+        "type": "object",
+        "description": "A process whose owner no longer resolves.",
+        "required": [
+          "process_id",
+          "code",
+          "name",
+          "reason"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Its FitSM code."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its display name."
+          },
+          "owner_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject recorded as accountable.\n\nReported rather than cleared: the value is evidence of who used to be\naccountable, which is what lets a human decide who is now."
+          },
+          "process_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The process."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the owner is considered gone."
+          }
+        }
+      },
+      "OwnerValidityResult": {
+        "type": "object",
+        "description": "The result of an owner-validity run.",
+        "required": [
+          "checked",
+          "gaps",
+          "left_unassigned",
+          "identity_reachable"
+        ],
+        "properties": {
+          "checked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many processes were checked.",
+            "minimum": 0
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerGap"
+            },
+            "description": "The ones whose owner no longer resolves."
+          },
+          "identity_reachable": {
+            "type": "boolean",
+            "description": "Whether the identity plane answered.\n\nA run that could not reach identity has checked nothing, and reporting\nzero gaps would read as a clean bill of health."
+          },
+          "left_unassigned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many were left without an owner because an owner was missing.\n\nNobody is assigned in their place. A process whose owner was chosen by a\njob is a process nobody is actually accountable for.",
+            "minimum": 0
+          }
+        }
+      },
+      "ParkedGate": {
+        "type": "object",
+        "description": "A parked gate as the dashboard renders it.",
+        "required": [
+          "id",
+          "record_ref",
+          "action",
+          "agent_name",
+          "risk_class",
+          "overdue",
+          "at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "The action that was gated."
+          },
+          "agent_name": {
+            "type": "string",
+            "description": "The agent that asked."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the gate parked."
+          },
+          "candidate_group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The humans who may decide it."
+          },
+          "claimed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who has claimed it, when somebody has."
+          },
+          "delegated_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who it has been delegated to, when it has."
+          },
+          "due_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the decision is due."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The decision."
+          },
+          "minutes_to_due": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long until the deadline, in minutes. Negative when overdue."
+          },
+          "overdue": {
+            "type": "boolean",
+            "description": "Whether the deadline has passed.\n\nReported rather than left for the consumer to compute: \"due two days ago\"\nand \"due in two days\" are different obligations, and every consumer that\nderives the difference does it slightly differently."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the gate parked."
+          },
+          "record_ref": {
+            "type": "string",
+            "description": "The record the action was taken against."
+          },
+          "risk_class": {
+            "type": "string",
+            "description": "The risk class, which sets the deadline."
+          }
+        }
+      },
+      "ParkedSummary": {
+        "type": "object",
+        "description": "The count of parked gates, for a badge.",
+        "required": [
+          "parked",
+          "overdue",
+          "claimed"
+        ],
+        "properties": {
+          "claimed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many are claimed and so being worked on.",
+            "minimum": 0
+          },
+          "overdue": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many are past their deadline.",
+            "minimum": 0
+          },
+          "parked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many are waiting.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProcessView": {
+        "type": "object",
+        "description": "A process as the API exposes it.",
+        "required": [
+          "id",
+          "code",
+          "name"
+        ],
+        "properties": {
+          "backup_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The backup owner."
+          },
+          "code": {
+            "type": "string",
+            "description": "The FitSM code."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The process."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "owner_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable human."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The parent process, when this is a child."
+          }
+        }
+      },
+      "SetOwnerRequest": {
+        "type": "object",
+        "description": "The body for assigning a process owner.",
+        "required": [
+          "owner_sub"
+        ],
+        "properties": {
+          "backup_sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The human who covers an absence."
+          },
+          "owner_sub": {
+            "type": "string",
+            "description": "The human who is accountable."
+          }
+        }
+      },
+      "SuspendGateRequest": {
+        "type": "object",
+        "description": "The body for suspending a gate.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why it is paused."
+          }
+        }
+      },
+      "TransitionRequest": {
+        "type": "object",
+        "description": "The body for an autonomy decision.",
+        "properties": {
+          "evidence_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The evidence reference a promotion must carry."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness"
+    },
+    {
+      "name": "status",
+      "description": "Operational lags"
+    },
+    {
+      "name": "processes",
+      "description": "Process ownership"
+    },
+    {
+      "name": "bindings",
+      "description": "Agent bindings and the autonomy ladder"
+    },
+    {
+      "name": "gate",
+      "description": "Gate evaluation and the decision ledger"
+    }
+  ]
+}
