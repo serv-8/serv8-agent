@@ -161,6 +161,10 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
         )
         .route("/v1/processes/{id}/owner", put(handlers::set_owner))
         .route("/v1/owners", get(handlers::list_owners))
+        .route(
+            "/v1/validate/binding",
+            post(crate::validate::validate_binding),
+        )
         .route("/v1/owners/coverage", get(crate::notify::owner_coverage))
         .route("/v1/gate/parked", get(crate::notify::list_parked))
         .route(

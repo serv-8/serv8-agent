@@ -45,3 +45,5 @@ pub mod server;
 pub mod status;
 /// Storage: the SQL behind each handler.
 pub mod store;
+/// Form-time validation for binding composition.
+pub mod validate;

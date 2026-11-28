@@ -62,7 +62,7 @@ impl sentin8::shield::admin::HasPolicyAdmin for AppState {
 }
 
 /// Standard database error mapping - never leaks SQL internals.
-fn err_db<E>(_e: E) -> (StatusCode, String) {
+pub(crate) fn err_db<E>(_e: E) -> (StatusCode, String) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "database error".to_string(),
