@@ -338,5 +338,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
 -- Append-only tables carry no UPDATE/DELETE grant, matching their policies.
 GRANT SELECT, INSERT ON agent.autonomy_history TO serv8_agent_service;
 GRANT SELECT, INSERT, UPDATE ON agent.gate_decisions TO serv8_agent_service;
-GRANT SELECT, INSERT, UPDATE, DELETE ON agent.outbox, agent.audit_journal
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent.outbox
+    TO serv8_agent_service;
+
+-- The audit journal is append-only to the service and updatable only for
+-- the relay watermark. No DELETE: an audit trail that can be deleted is
+-- not an audit trail, and the pusher is what marks a row delivered.
+GRANT SELECT, INSERT, UPDATE (pushed, pushed_at) ON agent.audit_journal
     TO serv8_agent_service;
