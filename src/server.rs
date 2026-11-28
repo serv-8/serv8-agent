@@ -132,6 +132,11 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
         policy: core.admin.policy.clone(),
         admin: core.admin.clone(),
         binding_cache: Arc::new(BindingCache::new()),
+        identity_url: core.config.sentin8_auth_issuer.clone(),
+        http: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|e| anyhow::anyhow!("identity client: {e}"))?,
     })
 }
 

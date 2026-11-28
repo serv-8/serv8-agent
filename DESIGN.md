@@ -420,7 +420,18 @@ flowchart TD
 
 1. A process cannot have a binding without an owner (enforced by a trigger and
    by the write path).
-2. `owner_sub` is never an M2M workload identity.
+2. `owner_sub` is never an M2M workload identity. The subject is resolved
+   against the identity plane at write time and refused when it is a machine,
+   when it does not resolve at all, and when it is blank. The refusal carries a
+   declared error code (`SERV8_AGENT_OWNER_NOT_A_PERSON`,
+   `SERV8_AGENT_OWNER_UNKNOWN`, `SERV8_AGENT_OWNER_SUBJECT_EMPTY`) so a client
+   branches on a string rather than on prose, and the check runs before the
+   write so a refusal leaves the previous owner standing. The machine-prefix
+   refusal is local and unconditional, which is what keeps the guard working
+   while the identity plane is unreachable; the directory lookup is the second
+   half and is skipped rather than failed when identity is down, because a
+   governance plane that stops accepting owner assignments during an identity
+   outage has converted an availability fault into a governance one.
 3. The autonomy CHECK constraint admits exactly the four levels and the
    `suspended` state.
 4. Promotion must move exactly one level and must carry `evidence_ref`;

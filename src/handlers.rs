@@ -42,6 +42,17 @@ pub struct AppState {
     pub admin: sentin8::shield::admin::SharedAdminState,
     /// The process-local binding cache, refreshed on the binding-changed event.
     pub binding_cache: Arc<crate::server::BindingCache>,
+    /// The identity plane's issuer URL, used to confirm an owner is a person.
+    ///
+    /// Empty means identity is not configured, which is the conformance posture:
+    /// the machine-prefix refusal still applies, and nothing else is enforced.
+    pub identity_url: String,
+    /// A small HTTP client for the identity lookup.
+    ///
+    /// Its own client rather than a shared one: the lookup runs on an
+    /// administrator's write path, which is low volume, and a shared client
+    /// tuned for the hot paths would give it the wrong timeout.
+    pub http: reqwest::Client,
 }
 
 impl sentin8::shield::admin::HasPolicyAdmin for AppState {
@@ -173,19 +184,14 @@ pub async fn set_owner(
     .await?;
     let env_id = crate::auth::require_env(&a)?;
 
-    // An M2M-shaped subject is refused here as well as at the gate, so the
-    // refusal is a typed 400 rather than a confusing authorization failure.
-    for subject in [Some(req.owner_sub.as_str()), req.backup_sub.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if subject.trim_start().starts_with("m2m-") || subject.trim().is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "an owner must be a named human; a machine workload cannot own a process".into(),
-            ));
-        }
-    }
+    // The owner is resolved against the identity plane before any write, so a
+    // refusal leaves the previous owner in place rather than half-replacing it.
+    crate::owner::validate_owners(
+        &state,
+        &headers,
+        &[Some(req.owner_sub.as_str()), req.backup_sub.as_deref()],
+    )
+    .await?;
 
     let mut conn = state.pool.acquire().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)

@@ -162,6 +162,31 @@ fn event_triggers() -> &'static [EventTriggerDecl] {
 /// # Errors
 ///
 /// Propagates a serialization failure from the shared printer rather than
+/// The error codes this service returns on a refused write.
+///
+/// Declared rather than inlined so the CLI can surface them at enrollment and a
+/// client can branch on a stable string instead of parsing prose. The owner
+/// codes are declared here because an owner refusal is the governance plane's
+/// most consequential 400: it is what stops a delegation of authority being
+/// handed to something that cannot be accountable for it.
+const ERROR_CODES: &[sentin8::registration::ErrorCode] = &[
+    sentin8::registration::ErrorCode {
+        enum_name: "OwnerNotAPerson",
+        error_code: crate::owner::OWNER_NOT_A_PERSON,
+        status_code: 400,
+    },
+    sentin8::registration::ErrorCode {
+        enum_name: "OwnerUnknown",
+        error_code: crate::owner::OWNER_UNKNOWN,
+        status_code: 400,
+    },
+    sentin8::registration::ErrorCode {
+        enum_name: "OwnerSubjectEmpty",
+        error_code: crate::owner::OWNER_SUBJECT_EMPTY,
+        status_code: 400,
+    },
+];
+
 /// emitting a partial document the CLI would act on.
 pub fn print(section: Option<String>) -> anyhow::Result<()> {
     let reg = Registration {
@@ -169,7 +194,7 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         subdomain: "agent",
         health_path: "/v1/health",
         admin_scopes: ADMIN_SCOPES,
-        error_codes: &[],
+        error_codes: ERROR_CODES,
         consent_providers: &[],
         consent_flows: &[],
         admin_ui: None,

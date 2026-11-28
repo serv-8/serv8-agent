@@ -26,6 +26,8 @@ pub mod domain;
 pub mod handlers;
 /// OpenAPI spec assembly.
 pub mod openapi;
+/// Owner validation against the identity plane.
+pub mod owner;
 /// The Shield authorization bridge.
 pub mod policy;
 /// Service self-registration declarations.
