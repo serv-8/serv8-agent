@@ -8,7 +8,7 @@ name = "serv8-agent"
 version = "1.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Serv8-dev/serv8-agent"
+repository = "https://github.com/serv-8/serv8-agent"
 rust-version = "1.85"
 description = "Serv8:Agent - process ownership, agent bindings, the autonomy ladder and the gate ledger."
 
@@ -27,7 +27,7 @@ path = "src/lib.rs"
 sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.0" }
 # The vertical namespace facade: the governance vocabulary every other serv8
 # service speaks.
-serv8 = { git = "https://github.com/Serv8-dev/serv8-sdk", tag = "serv8-sdk-v1.1.0" }
+serv8 = { git = "https://github.com/serv-8/serv8-sdk", tag = "serv8-sdk-v1.1.0" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
