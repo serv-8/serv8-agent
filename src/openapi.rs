@@ -20,6 +20,8 @@ use utoipa::OpenApi;
     paths(
         crate::handlers::health,
         crate::handlers::list_processes,
+        crate::handlers::create_process,
+        crate::handlers::list_owners,
         crate::handlers::set_owner,
         crate::handlers::list_bindings,
         crate::handlers::create_binding,
@@ -28,7 +30,11 @@ use utoipa::OpenApi;
         crate::handlers::suspend_binding,
         crate::handlers::resolve_binding,
         crate::handlers::evaluate_gate,
-        crate::handlers::list_gate_decisions
+        crate::handlers::list_gate_decisions,
+        crate::handlers::claim_gate,
+        crate::handlers::delegate_gate,
+        crate::handlers::suspend_gate,
+        crate::handlers::decide_gate
     ),
     components(schemas(
         crate::handlers::ProcessView,
@@ -36,6 +42,11 @@ use utoipa::OpenApi;
         crate::handlers::SetOwnerRequest,
         crate::handlers::CreateBindingRequest,
         crate::handlers::TransitionRequest,
+        crate::handlers::CreateProcessRequest,
+        crate::handlers::ClaimRequest,
+        crate::handlers::DelegateRequest,
+        crate::handlers::SuspendGateRequest,
+        crate::handlers::DecideRequest,
         crate::handlers::GateRequestBody,
         crate::handlers::GateVerdictBody,
     )),

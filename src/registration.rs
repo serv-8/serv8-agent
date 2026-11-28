@@ -42,6 +42,9 @@ const ADMIN_SCOPES: &[AdminScope] = &[
     AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:binding:demote"),
     AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:binding:suspend"),
     AdminScope::Tuple("serv8:agent:admin", "serv8:agent:gate:read"),
+    // The hand-off lifecycle. A decision is claimed and taken by an eligible
+    // person, so the scope is granted to the process-owner role.
+    AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:gate:decide"),
     // The two machine-only hot paths. Granted to the domain-service workloads
     // that call them; never reachable from the browser proxy.
     AdminScope::Tuple("serv8:agent:service", "serv8:agent:internal:resolve"),

@@ -145,8 +145,12 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
 
     router
         .route("/v1/health", get(handlers::health))
-        .route("/v1/processes", get(handlers::list_processes))
+        .route(
+            "/v1/processes",
+            get(handlers::list_processes).post(handlers::create_process),
+        )
         .route("/v1/processes/{id}/owner", put(handlers::set_owner))
+        .route("/v1/owners", get(handlers::list_owners))
         .route(
             "/v1/bindings",
             get(handlers::list_bindings).post(handlers::create_binding),
@@ -157,6 +161,19 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
         .route("/v1/bindings/{id}/suspend", post(handlers::suspend_binding))
         .route("/v1/gate/evaluate", post(handlers::evaluate_gate))
         .route("/v1/gate/decisions", get(handlers::list_gate_decisions))
+        .route("/v1/gate/decisions/{id}/claim", post(handlers::claim_gate))
+        .route(
+            "/v1/gate/decisions/{id}/delegate",
+            post(handlers::delegate_gate),
+        )
+        .route(
+            "/v1/gate/decisions/{id}/suspend",
+            post(handlers::suspend_gate),
+        )
+        .route(
+            "/v1/gate/decisions/{id}/decide",
+            post(handlers::decide_gate),
+        )
         // Sentin8:Policy admin API (shared implementation).
         .route(
             "/v1/admin/policy-sets",

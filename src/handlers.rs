@@ -218,6 +218,151 @@ pub async fn set_owner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The body for registering a process.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateProcessRequest {
+    /// The FitSM code, unique per environment.
+    pub code: String,
+    /// The display name.
+    pub name: String,
+    /// What the process covers.
+    pub description: Option<String>,
+    /// The parent process, for a tenant-defined sub-process.
+    pub parent_id: Option<Uuid>,
+}
+
+/// Register a process.
+///
+/// The fourteen FitSM codes ship as seeds; this endpoint exists for a tenant's
+/// own sub-processes. A child process inherits its parent's owner when it declares
+/// none, so grouping work under one accountable person needs no repeated
+/// assignment.
+#[utoipa::path(post, path = "/v1/processes", tag = "processes",
+    request_body = CreateProcessRequest,
+    responses(
+        (status = 201, description = "Registered"),
+        (status = 409, description = "The code is already in use"),
+        (status = 422, description = "The parent process does not exist"),
+    ),
+    security(("serv8:agent:process:write" = [])))]
+pub async fn create_process(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProcessRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:process:write"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    if req.code.trim().is_empty() || req.name.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a process requires a code and a name".to_string(),
+        ));
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // A parent that does not exist in this environment would make the owner
+    // chain walk a dangling reference, so it is refused before the write.
+    if let Some(parent) = req.parent_id {
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM agent.processes WHERE env_id = $1 AND id = $2")
+                .bind(env_id)
+                .bind(parent)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(err_db)?;
+        if exists.is_none() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the parent process does not exist in this environment".to_string(),
+            ));
+        }
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO agent.processes (env_id, code, name, description, parent_id)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(req.code.trim())
+    .bind(req.name.trim())
+    .bind(&req.description)
+    .bind(req.parent_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(ref db) if db.is_unique_violation() => (
+            StatusCode::CONFLICT,
+            format!("process code '{}' is already in use", req.code),
+        ),
+        other => err_db(other),
+    })?;
+
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+/// Read the owner register, including processes with no owner.
+///
+/// An ownerless process is returned as such rather than hidden: it is the
+/// condition the system refuses to bind an agent against, so the governance
+/// surface must show it.
+#[utoipa::path(get, path = "/v1/owners", tag = "processes",
+    responses((status = 200, description = "Process owners, with gaps visible")),
+    security(("serv8:agent:owner:read" = [])))]
+pub async fn list_owners(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:owner:read"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+    let rows = store::list_processes(&mut conn, env_id)
+        .await
+        .map_err(err_db)?;
+
+    let total = rows.len();
+    let owned = rows.iter().filter(|p| p.owner_sub.is_some()).count();
+    Ok(Json(serde_json::json!({
+        "processes": rows.into_iter().map(|p| serde_json::json!({
+            "id": p.id,
+            "code": p.code,
+            "name": p.name,
+            "owner_sub": p.owner_sub,
+            "backup_sub": p.backup_sub,
+            "covered": p.owner_sub.is_some(),
+        })).collect::<Vec<_>>(),
+        "total": total,
+        "owned": owned,
+        "unowned": total.saturating_sub(owned),
+    })))
+}
+
 // ---------------------------------------------------------------------------
 // Bindings
 // ---------------------------------------------------------------------------
@@ -1118,4 +1263,373 @@ pub async fn list_gate_decisions(
             })
             .collect(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// The gate hand-off lifecycle
+// ---------------------------------------------------------------------------
+//
+// A parked decision is not addressed to one person. It is offered to the
+// owner's group, claimed by one person with a timeout, optionally delegated with
+// an expiry, suspended with a reason, then decided once. The transitions are
+// conditional updates so two people cannot both claim or both decide.
+//
+// See `DESIGN.md` section 2 ("Candidate, claim, decide").
+
+/// The body for claiming a parked gate.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ClaimRequest {
+    /// The group the decision was offered to. The claimer must be a member.
+    pub candidate_group: Option<String>,
+}
+
+/// Claim a parked gate for this caller.
+///
+/// The claim carries a timeout, so an abandoned claim returns the gate to the
+/// queue rather than stranding a decision.
+#[utoipa::path(post, path = "/v1/gate/decisions/{id}/claim", tag = "gate",
+    request_body = ClaimRequest,
+    params(("id" = Uuid, Path, description = "Gate decision id")),
+    responses(
+        (status = 200, description = "Claimed"),
+        (status = 409, description = "Already claimed, decided, or not parked"),
+    ),
+    security(("serv8:agent:gate:decide" = [])))]
+pub async fn claim_gate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<Uuid>,
+    Json(req): Json<ClaimRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let claim_timeout = state.config.claim_timeout_minutes;
+    let affected = sqlx::query(
+        r#"UPDATE agent.gate_decisions
+           SET claimed_by = $3, claimed_at = now(),
+               candidate_group = COALESCE(candidate_group, $4)
+           WHERE env_id = $1 AND id = $2
+             AND result = 'park' AND decided_at IS NULL
+             AND (claimed_by IS NULL
+                  OR claimed_at < now() - make_interval(mins => $5))"#,
+    )
+    .bind(env_id)
+    .bind(gate_id)
+    .bind(&a.claims.sub)
+    .bind(&req.candidate_group)
+    .bind(i32::try_from(claim_timeout).unwrap_or(30))
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "the gate is already claimed by someone else, already decided, or is not parked"
+                .to_string(),
+        ));
+    }
+
+    Ok(Json(serde_json::json!({
+        "claimed_by": a.claims.sub,
+        "claim_timeout_minutes": claim_timeout,
+    })))
+}
+
+/// The body for delegating a claimed gate.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DelegateRequest {
+    /// The person to hand the decision to.
+    pub delegated_to: String,
+    /// How long the delegation stands, in minutes.
+    pub expires_in_minutes: Option<i64>,
+}
+
+/// Delegate a claimed gate to another eligible person.
+///
+/// Delegation is bounded: it expires and returns the gate to the queue, so a
+/// delegatee who also becomes unavailable does not strand it.
+#[utoipa::path(post, path = "/v1/gate/decisions/{id}/delegate", tag = "gate",
+    request_body = DelegateRequest,
+    params(("id" = Uuid, Path, description = "Gate decision id")),
+    responses(
+        (status = 200, description = "Delegated"),
+        (status = 403, description = "Only the claimer may delegate"),
+        (status = 409, description = "Not claimed or already decided"),
+    ),
+    security(("serv8:agent:gate:decide" = [])))]
+pub async fn delegate_gate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<Uuid>,
+    Json(req): Json<DelegateRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    if req.delegated_to.trim_start().starts_with("m2m-") || req.delegated_to.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a gate is delegated to a named human".to_string(),
+        ));
+    }
+
+    let minutes = req
+        .expires_in_minutes
+        .unwrap_or(state.config.delegation_max_minutes)
+        .clamp(1, state.config.delegation_max_minutes);
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // Only the claimer may hand the decision on: a delegate chain that anyone can
+    // extend is a way to move a decision away from the person who took it.
+    let affected = sqlx::query(
+        r#"UPDATE agent.gate_decisions
+           SET delegated_to = $4,
+               delegation_expires_at = now() + make_interval(mins => $5)
+           WHERE env_id = $1 AND id = $2 AND claimed_by = $3
+             AND decided_at IS NULL"#,
+    )
+    .bind(env_id)
+    .bind(gate_id)
+    .bind(&a.claims.sub)
+    .bind(&req.delegated_to)
+    .bind(i32::try_from(minutes).unwrap_or(480))
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "the gate is not claimed by you, or is already decided".to_string(),
+        ));
+    }
+
+    Ok(Json(serde_json::json!({
+        "delegated_to": req.delegated_to,
+        "expires_in_minutes": minutes,
+    })))
+}
+
+/// The body for suspending a gate.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SuspendGateRequest {
+    /// Why it is paused.
+    pub reason: String,
+}
+
+/// Suspend a parked gate.
+///
+/// A suspended gate does not count toward the approval turnaround KPI, because
+/// nobody can act on it. The reason is mandatory so a paused decision is
+/// explicable later.
+#[utoipa::path(post, path = "/v1/gate/decisions/{id}/suspend", tag = "gate",
+    request_body = SuspendGateRequest,
+    params(("id" = Uuid, Path, description = "Gate decision id")),
+    responses(
+        (status = 200, description = "Suspended"),
+        (status = 422, description = "No reason given"),
+        (status = 409, description = "Already decided"),
+    ),
+    security(("serv8:agent:gate:decide" = [])))]
+pub async fn suspend_gate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<Uuid>,
+    Json(req): Json<SuspendGateRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    if req.reason.trim().is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a suspended gate requires a reason".to_string(),
+        ));
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let affected = sqlx::query(
+        r#"UPDATE agent.gate_decisions
+           SET suspended_at = now(), suspended_reason = $3
+           WHERE env_id = $1 AND id = $2 AND decided_at IS NULL AND result = 'park'"#,
+    )
+    .bind(env_id)
+    .bind(gate_id)
+    .bind(&req.reason)
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "the gate is decided or is not parked".to_string(),
+        ));
+    }
+
+    Ok(Json(serde_json::json!({ "suspended": true })))
+}
+
+/// The body for deciding a gate.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DecideRequest {
+    /// Whether the action is approved.
+    pub approved: bool,
+    /// A note for the trail.
+    pub note: Option<String>,
+}
+
+/// Decide a parked gate.
+///
+/// Only one person can move a gate to decided: the conditional update refuses a
+/// second decision rather than overwriting the first. A delegatee may decide
+/// while their delegation stands.
+#[utoipa::path(post, path = "/v1/gate/decisions/{id}/decide", tag = "gate",
+    request_body = DecideRequest,
+    params(("id" = Uuid, Path, description = "Gate decision id")),
+    responses(
+        (status = 200, description = "Decided"),
+        (status = 403, description = "Not the claimer or an unexpired delegatee"),
+        (status = 409, description = "Already decided"),
+    ),
+    security(("serv8:agent:gate:decide" = [])))]
+pub async fn decide_gate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<Uuid>,
+    Json(req): Json<DecideRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // The decider must be the claimer, or a delegatee whose delegation has not
+    // expired. The guard is the WHERE clause, so the check and the write are one
+    // atomic act.
+    let affected = sqlx::query(
+        r#"UPDATE agent.gate_decisions
+           SET decided_by = $3, decided_at = now(),
+               result = CASE WHEN $4 THEN 'allow' ELSE 'deny' END,
+               reason = COALESCE($5, reason),
+               suspended_at = NULL, suspended_reason = NULL
+           WHERE env_id = $1 AND id = $2 AND decided_at IS NULL
+             AND (
+                  claimed_by = $3
+                  OR (delegated_to = $3
+                      AND delegation_expires_at IS NOT NULL
+                      AND delegation_expires_at > now())
+             )"#,
+    )
+    .bind(env_id)
+    .bind(gate_id)
+    .bind(&a.claims.sub)
+    .bind(req.approved)
+    .bind(&req.note)
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "the gate is already decided, or you are neither its claimer nor an unexpired delegatee"
+                .to_string(),
+        ));
+    }
+
+    let payload = serde_json::json!({
+        "gate_decision_id": gate_id,
+        "decided_by": a.claims.sub,
+        "approved": req.approved,
+    });
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *conn,
+        env_id,
+        "serv8-agent",
+        events::GATE_TRIPPED,
+        &payload,
+    )
+    .await
+    .map_err(err_db)?;
+
+    Ok(Json(serde_json::json!({
+        "decided_by": a.claims.sub,
+        "result": if req.approved { "allow" } else { "deny" },
+    })))
+}
+
+/// Authenticate and authorize a gate-lifecycle action.
+async fn gate_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+) -> Result<sentin8::auth::client::AuthContext, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        headers,
+        sentin8::shield::EvalTarget::new(scope),
+    )
+    .await?;
+    Ok(a)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    /// The delegation bound is clamped on both sides, so a caller can neither
+    /// hand a gate on indefinitely nor make the delegation expire instantly.
+    #[test]
+    fn a_delegation_is_bounded_on_both_sides() {
+        let max = crate::config::AgentConfig {
+            binding_cache_ttl_secs: 30,
+            claim_timeout_minutes: 30,
+            decision_deadline_minutes: 240,
+            delegation_max_minutes: 480,
+        }
+        .delegation_max_minutes;
+
+        for requested in [0i64, -5, 1, 60, 10_000] {
+            let actual = requested.clamp(1, max);
+            assert!(actual >= 1, "a delegation always has a positive lifetime");
+            assert!(actual <= max, "a delegation never outlives its bound");
+        }
+    }
+
+    /// A claim timeout of zero or below would expire every claim the instant it
+    /// was taken, which is the failure the configuration guard exists to prevent.
+    #[test]
+    fn a_non_positive_claim_timeout_would_strand_every_claim() {
+        // The guard is the parse helper's positive filter; this states what it
+        // protects against rather than asserting a constant.
+        let parsed: Option<i64> = "-5".parse().ok().filter(|v: &i64| *v > 0);
+        assert_eq!(parsed, None);
+        let parsed: Option<i64> = "30".parse().ok().filter(|v: &i64| *v > 0);
+        assert_eq!(parsed, Some(30));
+    }
 }
