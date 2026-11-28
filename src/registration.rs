@@ -15,6 +15,42 @@ use sentin8::registration::{
     AdminScope, EventTriggerDecl, M2mGrant, PgRole, PolicySetDecl, Registration, SqlMigration,
 };
 
+/// The pages Sentin8:Dash renders for this service.
+///
+/// Declared rather than discovered: Dash builds its sidebar from this list,
+/// so a page that is not here is unreachable no matter what the renderer knows
+/// about. The icons are Material Icons code points.
+const ADMIN_PAGES: &[sentin8::registration::AdminUiPage] = &[
+    sentin8::registration::AdminUiPage {
+        route: "processes",
+        label: "Processes",
+        ui_endpoint: "/v1/admin/ui/processes",
+        data_endpoint: "/v1/health",
+        icon: "0xe7ef",
+    },
+    sentin8::registration::AdminUiPage {
+        route: "owners",
+        label: "Owners",
+        ui_endpoint: "/v1/admin/ui/owners",
+        data_endpoint: "/v1/health",
+        icon: "0xe7ef",
+    },
+    sentin8::registration::AdminUiPage {
+        route: "bindings",
+        label: "Agent bindings",
+        ui_endpoint: "/v1/admin/ui/bindings",
+        data_endpoint: "/v1/health",
+        icon: "0xe7ef",
+    },
+    sentin8::registration::AdminUiPage {
+        route: "gates",
+        label: "Gate ledger",
+        ui_endpoint: "/v1/admin/ui/gates",
+        data_endpoint: "/v1/health",
+        icon: "0xe7ef",
+    },
+];
+
 const SQL_1_INIT: &str = include_str!("../sql/init.sql");
 
 const PG_ROLES: &[PgRole] = &[PgRole {
@@ -197,7 +233,12 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         error_codes: ERROR_CODES,
         consent_providers: &[],
         consent_flows: &[],
-        admin_ui: None,
+        admin_ui: Some(sentin8::registration::AdminUi {
+            label: "Serv8 Agent",
+            icon: "0xe7ef",
+            service_flag: "serv8_agent",
+            pages: ADMIN_PAGES,
+        }),
         sql_migrations: vec![SqlMigration {
             version: 1,
             name: "init",
