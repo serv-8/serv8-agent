@@ -31,6 +31,7 @@ use utoipa::OpenApi;
         crate::handlers::resolve_binding,
         crate::handlers::evaluate_gate,
         crate::handlers::list_gate_decisions,
+        crate::notify::owner_coverage,
         crate::notify::list_parked,
         crate::notify::parked_summary,
         crate::notify::check_owner_validity,
@@ -40,6 +41,8 @@ use utoipa::OpenApi;
         crate::handlers::decide_gate
     ),
     components(schemas(
+        crate::notify::CoverageRow,
+        crate::notify::CoverageReport,
         crate::notify::ParkedGate,
         crate::notify::ParkedSummary,
         crate::notify::OwnerGap,

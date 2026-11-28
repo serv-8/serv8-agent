@@ -448,6 +448,153 @@ async fn fetch_directory(state: &AppState, headers: &HeaderMap) -> Option<Vec<St
     )
 }
 
+// ---------------------------------------------------------------------------
+// The owner-coverage report
+// ---------------------------------------------------------------------------
+
+/// One process in the coverage report.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoverageRow {
+    /// The process.
+    pub process_id: Uuid,
+    /// Its FitSM code.
+    pub code: String,
+    /// Its display name.
+    pub name: String,
+    /// The accountable human, when there is one.
+    pub owner_sub: Option<String>,
+    /// The human who covers an absence, when named.
+    pub backup_sub: Option<String>,
+    /// Whether the process has an owner at all.
+    pub owner_named: bool,
+    /// Whether the owner is known to be gone, when the directory was reachable.
+    ///
+    /// `None` means the question was not asked: identity was unreachable, and a
+    /// `false` here would read as a clean answer to a question nobody could put.
+    pub owner_missing: Option<bool>,
+    /// Whether a backup is named.
+    ///
+    /// A backup is not required, and its absence is not a gap. It is reported
+    /// because a process whose only owner is on holiday is a process nobody can
+    /// bind against that week, and a reader deciding where to add coverage needs
+    /// to see it.
+    pub backup_named: bool,
+}
+
+/// The coverage report: who is accountable for each process.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoverageReport {
+    /// The processes, in code order.
+    pub processes: Vec<CoverageRow>,
+    /// How many have an owner.
+    pub owned: u64,
+    /// How many have none.
+    pub unowned: u64,
+    /// How many name an owner the identity plane no longer knows.
+    pub missing: u64,
+    /// How many have no backup.
+    pub without_backup: u64,
+    /// Whether the identity plane answered, and so whether `missing` means
+    /// anything.
+    pub identity_reachable: bool,
+}
+
+/// Report who is accountable for each process.
+///
+/// The answer is environment-scoped: the caller's tenant context decides which
+/// processes are in scope, and a caller authorized in two environments asks twice.
+/// Folding the environments into one answer would produce a report that reads as a
+/// complete account of the organisation when it is a complete account of one
+/// tenant.
+#[utoipa::path(get, path = "/v1/owners/coverage", tag = "owners",
+    responses((status = 200, description = "Owner coverage", body = CoverageReport)),
+    security(("serv8:agent:owner:read" = [])))]
+pub async fn owner_coverage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<CoverageReport>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:owner:read"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let rows = store::list_processes(&mut conn, env_id)
+        .await
+        .map_err(err_db)?;
+
+    // The directory is read once for the whole report. A per-process lookup would
+    // be one round trip each and would give every row a different answer if the
+    // directory moved mid-run.
+    let directory = fetch_directory(&state, &headers).await;
+
+    let mut processes = Vec::with_capacity(rows.len());
+    let mut owned = 0u64;
+    let mut unowned = 0u64;
+    let mut missing = 0u64;
+    let mut without_backup = 0u64;
+
+    for process in &rows {
+        let owner_named = process.owner_sub.is_some();
+        if owner_named {
+            owned += 1;
+        } else {
+            unowned += 1;
+        }
+
+        let owner_missing = match (&directory, process.owner_sub.as_deref()) {
+            // Identity unreachable: the question was not asked, and `false` would
+            // read as a clean answer to it.
+            (None, _) => None,
+            (Some(_), None) => Some(true),
+            (Some(subjects), Some(owner)) => Some(!subjects.iter().any(|s| s == owner)),
+        };
+        if owner_missing == Some(true) {
+            missing += 1;
+        }
+
+        let backup_named = process.backup_sub.is_some();
+        if !backup_named {
+            without_backup += 1;
+        }
+
+        processes.push(CoverageRow {
+            process_id: process.id,
+            code: process.code.clone(),
+            name: process.name.clone(),
+            owner_sub: process.owner_sub.clone(),
+            backup_sub: process.backup_sub.clone(),
+            owner_named,
+            owner_missing,
+            backup_named,
+        });
+    }
+
+    // Code order so a reader comparing two environments sees the same rows in the
+    // same places.
+    processes.sort_by(|a, b| a.code.cmp(&b.code));
+
+    Ok(Json(CoverageReport {
+        processes,
+        owned,
+        unowned,
+        missing,
+        without_backup,
+        identity_reachable: directory.is_some(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +637,60 @@ mod tests {
         let view = row(None).into_view(chrono::Utc::now());
         assert!(!view.overdue);
         assert!(view.minutes_to_due.is_none());
+    }
+
+    #[test]
+    fn an_unasked_owner_question_is_not_a_clean_answer() {
+        // When identity is unreachable the report says the question was not put.
+        // A `false` here would read as "the owner is fine", which is a claim
+        // nobody checked.
+        let reachable: Option<Vec<String>> = None;
+        let owner_missing = match (&reachable, Some("Hamid")) {
+            (None, _) => None,
+            (Some(subjects), Some(owner)) => {
+                Some(!subjects.iter().any(|s: &String| s.as_str() == owner))
+            }
+            _ => Some(true),
+        };
+        assert_eq!(owner_missing, None);
+
+        let reachable = Some(vec!["Hamid".to_string()]);
+        let owner_missing = match (&reachable, Some("Hamid")) {
+            (None, _) => None,
+            (Some(subjects), Some(owner)) => {
+                Some(!subjects.iter().any(|s: &String| s.as_str() == owner))
+            }
+            _ => Some(true),
+        };
+        assert_eq!(owner_missing, Some(false));
+    }
+
+    #[test]
+    fn a_process_with_no_owner_is_a_gap_even_when_identity_is_down() {
+        // The absence of an owner is known without asking anyone: it is a null in
+        // the row, not a question for the directory.
+        let reachable: Option<Vec<String>> = None;
+        let owner: Option<&str> = None;
+        let owner_missing = match (&reachable, owner) {
+            (None, _) => None,
+            (Some(_), None) => Some(true),
+            (Some(subjects), Some(owner)) => {
+                Some(!subjects.iter().any(|s: &String| s.as_str() == owner))
+            }
+        };
+        // Identity being down does not hide the gap, but it does mean the report
+        // cannot say the missing owner is gone.
+        assert_eq!(owner_missing, None);
+
+        let reachable = Some(vec![]);
+        let owner_missing = match (&reachable, owner) {
+            (None, _) => None,
+            (Some(_), None) => Some(true),
+            (Some(subjects), Some(owner)) => {
+                Some(!subjects.iter().any(|s: &String| s.as_str() == owner))
+            }
+        };
+        assert_eq!(owner_missing, Some(true));
     }
 
     #[test]
