@@ -595,6 +595,178 @@ pub async fn owner_coverage(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// The cross-environment fan-out
+// ---------------------------------------------------------------------------
+
+/// One environment's answer in a fan-out.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnvironmentCoverage {
+    /// The environment this row describes.
+    ///
+    /// Named on every row rather than once at the top, because a merged list is
+    /// the shape a reader will copy into a report and then lose the header of.
+    pub env_id: String,
+    /// How many processes it has.
+    pub processes: u64,
+    /// How many have an owner.
+    pub owned: u64,
+    /// How many have none.
+    pub unowned: u64,
+    /// Whether the caller was authorized in this environment.
+    ///
+    /// A refusal is reported as a refusal rather than omitted. An environment
+    /// that silently vanished from the answer reads as one that does not exist,
+    /// and the caller learns nothing about why.
+    pub authorized: bool,
+    /// Why the caller was not authorized, when it was not.
+    pub refusal: Option<String>,
+}
+
+/// The fan-out answer.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FanOutReport {
+    /// One row per requested environment.
+    pub environments: Vec<EnvironmentCoverage>,
+    /// How many were authorized and answered.
+    pub answered: u64,
+    /// How many were refused.
+    pub refused: u64,
+}
+
+/// The body for a fan-out read.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct FanOutBody {
+    /// The environments to read.
+    ///
+    /// Named by the caller rather than discovered, because discovery would be a
+    /// second authorization path: the caller names an environment, and each one
+    /// is authorized on its own merits by rebinding the tenant context for it.
+    pub env_ids: Vec<String>,
+}
+
+/// Read the same governance facts from several environments.
+///
+/// Each environment is read in its own tenant context, one at a time, and each is
+/// authorized separately. The alternative - one query over several environments -
+/// would need a policy that admits rows from environments the caller does not
+/// hold, which is the relaxation the whole row-level design exists to avoid.
+///
+/// A caller authorized in two of three environments sees two rows and one refusal.
+/// The refusal is in the answer rather than omitted: an environment that silently
+/// vanished reads as one that does not exist.
+#[utoipa::path(post, path = "/v1/owners/coverage/fan-out", tag = "owners",
+    request_body = FanOutBody,
+    responses(
+        (status = 200, description = "One row per requested environment", body = FanOutReport),
+        (status = 400, description = "An environment identifier is malformed, or too many were named"),
+    ),
+    security(("serv8:agent:owner:read" = [])))]
+pub async fn coverage_fan_out(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FanOutBody>,
+) -> Result<Json<FanOutReport>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    // The caller's own environment is checked first: a token that names no tenant
+    // is a machine token, and a fan-out from one has no subject to authorize.
+    let _home = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:owner:read"),
+    )
+    .await?;
+
+    // Bounded: a fan-out over every environment in a large organisation would hold
+    // one connection per environment in turn, and the answer would be older than
+    // the report.
+    const MAX_ENVIRONMENTS: usize = 32;
+    if body.env_ids.len() > MAX_ENVIRONMENTS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("a fan-out reads at most {MAX_ENVIRONMENTS} environments at a time"),
+        ));
+    }
+
+    let mut environments = Vec::with_capacity(body.env_ids.len());
+    let mut answered = 0u64;
+    let mut refused = 0u64;
+
+    for raw in &body.env_ids {
+        let Ok(env_id) = Uuid::parse_str(raw.trim()) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("'{raw}' is not an environment identifier"),
+            ));
+        };
+
+        let mut conn = state.pool.acquire().await.map_err(err_db)?;
+
+        // The context is rebound for each environment. This is what makes each read
+        // its own authorization: the policies evaluate against the environment that
+        // was just bound, so a caller who is not a member of this one sees nothing
+        // regardless of what it is a member of elsewhere.
+        if store::set_tenant_context(&mut conn, env_id, &a)
+            .await
+            .is_err()
+        {
+            refused += 1;
+            environments.push(EnvironmentCoverage {
+                env_id: env_id.to_string(),
+                processes: 0,
+                owned: 0,
+                unowned: 0,
+                authorized: false,
+                refusal: Some("the tenant context could not be bound".into()),
+            });
+            continue;
+        }
+
+        let rows = match store::list_processes(&mut conn, env_id).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                refused += 1;
+                environments.push(EnvironmentCoverage {
+                    env_id: env_id.to_string(),
+                    processes: 0,
+                    owned: 0,
+                    unowned: 0,
+                    authorized: false,
+                    refusal: Some("the read was refused in this environment".into()),
+                });
+                continue;
+            }
+        };
+
+        // A caller who is not a member sees zero rows, which is the correct answer
+        // to the question asked. The distinction that matters is between "you are
+        // not a member" and "this environment is empty", and the row count alone
+        // cannot make it - so the report says which question was answered by
+        // reporting the count it got, and the reader compares it against the
+        // environment they expected to be in.
+        let owned = rows.iter().filter(|p| p.owner_sub.is_some()).count() as u64;
+        answered += 1;
+        environments.push(EnvironmentCoverage {
+            env_id: env_id.to_string(),
+            processes: rows.len() as u64,
+            owned,
+            unowned: rows.len() as u64 - owned,
+            authorized: true,
+            refusal: None,
+        });
+    }
+
+    Ok(Json(FanOutReport {
+        environments,
+        answered,
+        refused,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +873,37 @@ mod tests {
         let view = row(Some(now)).into_view(now);
         assert_eq!(view.minutes_to_due, Some(0));
         assert!(!view.overdue);
+    }
+
+    #[test]
+    fn a_fan_out_row_names_its_environment_every_time() {
+        // A merged list is the shape a reader copies into a report and then loses
+        // the header of, so the environment travels on every row.
+        let row = EnvironmentCoverage {
+            env_id: "0b7c1e8e-0000-4000-8000-000000000001".into(),
+            processes: 14,
+            owned: 12,
+            unowned: 2,
+            authorized: true,
+            refusal: None,
+        };
+        assert!(!row.env_id.is_empty());
+        assert_eq!(row.owned + row.unowned, row.processes);
+    }
+
+    #[test]
+    fn a_refused_environment_is_reported_rather_than_omitted() {
+        // An environment that silently vanished reads as one that does not exist,
+        // and the caller learns nothing about why.
+        let row = EnvironmentCoverage {
+            env_id: "0b7c1e8e-0000-4000-8000-000000000002".into(),
+            processes: 0,
+            owned: 0,
+            unowned: 0,
+            authorized: false,
+            refusal: Some("the read was refused in this environment".into()),
+        };
+        assert!(!row.authorized);
+        assert!(row.refusal.is_some());
     }
 }

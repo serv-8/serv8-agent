@@ -166,6 +166,10 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
             post(crate::validate::validate_binding),
         )
         .route("/v1/owners/coverage", get(crate::notify::owner_coverage))
+        .route(
+            "/v1/owners/coverage/fan-out",
+            post(crate::notify::coverage_fan_out),
+        )
         .route("/v1/gate/parked", get(crate::notify::list_parked))
         .route(
             "/v1/gate/parked/summary",
