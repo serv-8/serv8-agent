@@ -968,6 +968,11 @@ pub struct GateRequestBody {
     pub record_ref: String,
     /// Idempotency key, derived from the run and tool call.
     pub idempotency_key: String,
+    /// The correlation id of the request that produced this evaluation.
+    ///
+    /// Carried so an agent-originated change can be joined back to the platform
+    /// run and the tool call that asked for it.
+    pub correlation_id: Option<String>,
 }
 
 /// The gate verdict as the API returns it.
@@ -1048,6 +1053,7 @@ pub async fn evaluate_gate(
                 reason: Some("no_binding"),
                 record_ref: &req.record_ref,
                 idempotency_key: &req.idempotency_key,
+                correlation_id: body.correlation_id.as_deref(),
                 due_at: None,
             },
         )
@@ -1078,6 +1084,7 @@ pub async fn evaluate_gate(
                 reason: Some("no_owner"),
                 record_ref: &req.record_ref,
                 idempotency_key: &req.idempotency_key,
+                correlation_id: body.correlation_id.as_deref(),
                 due_at: None,
             },
         )
@@ -1128,6 +1135,7 @@ pub async fn evaluate_gate(
             reason,
             record_ref: &req.record_ref,
             idempotency_key: &req.idempotency_key,
+            correlation_id: body.correlation_id.as_deref(),
             due_at,
         },
     )

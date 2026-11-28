@@ -165,6 +165,10 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
             "/v1/validate/binding",
             post(crate::validate::validate_binding),
         )
+        .route(
+            "/v1/audit/correlation/{correlation_id}",
+            get(crate::notify::correlation_trail),
+        )
         .route("/v1/owners/coverage", get(crate::notify::owner_coverage))
         .route(
             "/v1/owners/coverage/fan-out",

@@ -375,6 +375,11 @@ pub struct GateDecisionRecord<'a> {
     pub reason: Option<&'a str>,
     /// The record the action targets.
     pub record_ref: &'a str,
+    /// The correlation id of the request that produced this evaluation.
+    ///
+    /// What lets an agent-originated change be joined back to the platform run
+    /// and the tool call that asked for it.
+    pub correlation_id: Option<&'a str>,
     /// The dedupe key, derived from the run and tool call.
     pub idempotency_key: &'a str,
     /// The decision deadline, for a park.
@@ -398,8 +403,9 @@ pub async fn insert_gate_decision(
     let id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO agent.gate_decisions
              (env_id, binding_id, agent_name, action, risk_class, confidence_bp,
-              spend_amount, result, reason, record_ref, due_at, idempotency_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+              spend_amount, result, reason, record_ref, due_at, idempotency_key,
+              correlation_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
            ON CONFLICT (env_id, idempotency_key) DO UPDATE
              SET agent_name = agent.gate_decisions.agent_name
            RETURNING id"#,
@@ -416,6 +422,7 @@ pub async fn insert_gate_decision(
     .bind(rec.record_ref)
     .bind(rec.due_at)
     .bind(rec.idempotency_key)
+    .bind(rec.correlation_id)
     .fetch_one(&mut *conn)
     .await?;
     Ok(id)

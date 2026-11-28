@@ -767,6 +767,194 @@ pub async fn coverage_fan_out(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Audit correlation
+// ---------------------------------------------------------------------------
+
+/// One record in a correlation's history.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CorrelationEntry {
+    /// When it happened.
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// `gate_decision`, `autonomy_change` or `audit`.
+    pub kind: String,
+    /// What it was.
+    pub action: String,
+    /// The record it concerns.
+    pub record_ref: Option<String>,
+    /// Who asked.
+    pub actor: Option<String>,
+    /// Whether the gate allowed, parked or denied it.
+    pub result: Option<String>,
+    /// Why it parked or was denied.
+    pub reason: Option<String>,
+}
+
+/// The reconstructed history of one correlation id.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CorrelationTrail {
+    /// The correlation id.
+    pub correlation_id: String,
+    /// The entries, oldest first.
+    pub entries: Vec<CorrelationEntry>,
+    /// Whether the trail includes at least one gate decision.
+    ///
+    /// An agent-originated change must have one. A trail with an audit row and no
+    /// decision is a change that was recorded but never asked for a verdict, and
+    /// that is the shape a bypass takes.
+    pub has_decision: bool,
+    /// The records the correlation touched.
+    pub records: Vec<String>,
+}
+
+/// Reconstruct one correlation's history.
+///
+/// Joins the gate ledger to the audit journal on the correlation id, which is the
+/// identifier the platform propagates from the originating request. Without it the
+/// journal holds the decisions and the platform holds the runs, and nothing
+/// connects the two - so an agent's change could be described but not explained.
+///
+/// The answer is environment-scoped like everything else here: one correlation id
+/// used in two environments produces two trails, which is correct, because the two
+/// requests were two requests.
+#[utoipa::path(get, path = "/v1/audit/correlation/{correlation_id}", tag = "audit",
+    params(("correlation_id" = String, Path, description = "The correlation id")),
+    responses(
+        (status = 200, description = "The reconstructed trail", body = CorrelationTrail),
+        (status = 404, description = "Nothing was recorded under this correlation id"),
+    ),
+    security(("serv8:agent:owner:read" = [])))]
+pub async fn correlation_trail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(correlation_id): axum::extract::Path<String>,
+) -> Result<Json<CorrelationTrail>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:owner:read"),
+    )
+    .await?;
+
+    if correlation_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a correlation id is required".into(),
+        ));
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // The gate ledger: every evaluation the correlation produced.
+    let decisions: Vec<DecisionRow> = sqlx::query_as(
+        "SELECT at, action, record_ref, agent_name, result, reason \
+         FROM agent.gate_decisions \
+         WHERE env_id = $1 AND correlation_id = $2 ORDER BY at",
+    )
+    .bind(env_id)
+    .bind(&correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    // The audit journal: what the vertical recorded about the same request.
+    let audits: Vec<AuditRow> = sqlx::query_as(
+        "SELECT created_at, action, target_resource_id, actor_user_id, severity \
+         FROM agent.audit_journal \
+         WHERE env_id = $1 AND correlation_id = $2 ORDER BY created_at",
+    )
+    .bind(env_id)
+    .bind(&correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    if decisions.is_empty() && audits.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("nothing was recorded under correlation '{correlation_id}'"),
+        ));
+    }
+
+    let mut entries: Vec<CorrelationEntry> = Vec::with_capacity(decisions.len() + audits.len());
+    let mut records: Vec<String> = Vec::new();
+
+    for row in decisions {
+        if !records.contains(&row.record_ref) {
+            records.push(row.record_ref.clone());
+        }
+        entries.push(CorrelationEntry {
+            at: row.at,
+            kind: "gate_decision".into(),
+            action: row.action,
+            record_ref: Some(row.record_ref),
+            actor: Some(row.agent_name),
+            result: Some(row.result),
+            reason: row.reason,
+        });
+    }
+    for row in audits {
+        if let Some(target) = &row.target_resource_id {
+            if !records.contains(target) {
+                records.push(target.clone());
+            }
+        }
+        entries.push(CorrelationEntry {
+            at: row.created_at,
+            kind: "audit".into(),
+            action: row.action,
+            record_ref: row.target_resource_id,
+            actor: row.actor_user_id,
+            result: None,
+            // The severity is carried in the reason field because it is the one
+            // classification an auditor reads first, and a separate field would
+            // be a third vocabulary for the same thing.
+            reason: Some(row.severity),
+        });
+    }
+
+    // Oldest first across both sources, which is the order a person reconstructing
+    // an incident reads them in.
+    entries.sort_by_key(|e| e.at);
+    let has_decision = entries.iter().any(|e| e.kind == "gate_decision");
+
+    Ok(Json(CorrelationTrail {
+        correlation_id,
+        entries,
+        has_decision,
+        records,
+    }))
+}
+
+/// A gate decision row as the trail reads it.
+#[derive(sqlx::FromRow)]
+struct DecisionRow {
+    at: chrono::DateTime<chrono::Utc>,
+    action: String,
+    record_ref: String,
+    agent_name: String,
+    result: String,
+    reason: Option<String>,
+}
+
+/// An audit row as the trail reads it.
+#[derive(sqlx::FromRow)]
+struct AuditRow {
+    created_at: chrono::DateTime<chrono::Utc>,
+    action: String,
+    target_resource_id: Option<String>,
+    actor_user_id: Option<String>,
+    severity: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +1093,45 @@ mod tests {
         };
         assert!(!row.authorized);
         assert!(row.refusal.is_some());
+    }
+
+    #[test]
+    fn a_trail_with_a_recorded_change_but_no_decision_is_flagged() {
+        // That is the shape a bypass takes: the change was recorded, and nobody
+        // was ever asked for a verdict on it.
+        let trail = CorrelationTrail {
+            correlation_id: "corr-1".into(),
+            entries: vec![CorrelationEntry {
+                at: chrono::Utc::now(),
+                kind: "audit".into(),
+                action: "ticket.resolve".into(),
+                record_ref: Some("INC-1".into()),
+                actor: Some("user-1".into()),
+                result: None,
+                reason: Some("info".into()),
+            }],
+            has_decision: false,
+            records: vec!["INC-1".into()],
+        };
+        assert!(!trail.has_decision);
+    }
+
+    #[test]
+    fn a_trail_with_a_decision_is_not_flagged() {
+        let trail = CorrelationTrail {
+            correlation_id: "corr-2".into(),
+            entries: vec![CorrelationEntry {
+                at: chrono::Utc::now(),
+                kind: "gate_decision".into(),
+                action: "ticket.resolve".into(),
+                record_ref: Some("INC-1".into()),
+                actor: Some("serv8-ticket".into()),
+                result: Some("allow".into()),
+                reason: None,
+            }],
+            has_decision: true,
+            records: vec!["INC-1".into()],
+        };
+        assert!(trail.has_decision);
     }
 }

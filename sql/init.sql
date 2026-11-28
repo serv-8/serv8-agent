@@ -196,6 +196,11 @@ CREATE TABLE IF NOT EXISTS agent.gate_decisions (
     decided_by      TEXT,
     decided_at      TIMESTAMPTZ,
     idempotency_key TEXT NOT NULL,
+    -- The correlation id of the request that produced this evaluation. It is what
+    -- lets an agent-originated change be joined back to the platform run and the
+    -- tool call that asked for it: without it the audit journal holds the
+    -- decisions and the platform holds the runs, and nothing connects the two.
+    correlation_id  TEXT,
     at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT gate_decisions_env_idem_key UNIQUE (env_id, idempotency_key)
 );
