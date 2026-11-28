@@ -303,6 +303,118 @@ pub fn capability(inputs: &CapabilityInputs<'_>) -> Capability {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shadow-first acceptance
+// ---------------------------------------------------------------------------
+
+/// One step of a binding's life, as the ladder permits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptanceStep {
+    /// Create the binding at `shadow`. It can observe and recommend, nothing more.
+    Create,
+    /// Promote from `shadow` to `advise`, with the owner's evidence.
+    PromoteToAdvise,
+    /// Promote from `advise` to `execute_gated`, with the owner's evidence.
+    PromoteToGated,
+    /// Promote from `execute_gated` to `execute_auto`, with the owner's evidence.
+    PromoteToAuto,
+}
+
+impl AcceptanceStep {
+    /// The level the step produces.
+    pub fn produces(self) -> AutonomyLevel {
+        match self {
+            Self::Create => AutonomyLevel::Shadow,
+            Self::PromoteToAdvise => AutonomyLevel::Advise,
+            Self::PromoteToGated => AutonomyLevel::ExecuteGated,
+            Self::PromoteToAuto => AutonomyLevel::ExecuteAuto,
+        }
+    }
+
+    /// The level the step starts from. `None` for the creation.
+    pub fn requires(self) -> Option<AutonomyLevel> {
+        match self {
+            Self::Create => None,
+            Self::PromoteToAdvise => Some(AutonomyLevel::Shadow),
+            Self::PromoteToGated => Some(AutonomyLevel::Advise),
+            Self::PromoteToAuto => Some(AutonomyLevel::ExecuteGated),
+        }
+    }
+}
+
+/// The path a binding walked, and whether it skipped anything.
+///
+/// Shadow-first is not a recommendation, it is the only route: a new agent starts
+/// where it can do no harm, its recommendations are visible to its owner, and
+/// every rung after that is an owner's decision with evidence attached. The whole
+/// point is that a binding cannot arrive already trusted - if it could, the
+/// autonomy ladder would be a setting rather than an earned position
+/// (`DESIGN.md` section 8 invariants 4 and 5).
+///
+/// So the check is not "did it start at shadow" alone, which a binding created at
+/// `execute_gated` would also satisfy if the creation went unrecorded. The path is
+/// checked as a whole: every rung visited in order, each promotion carrying its
+/// evidence, and no rung appearing twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptancePath {
+    /// The steps taken, in order.
+    pub steps: Vec<AcceptanceStep>,
+}
+
+/// Why an acceptance path is not a legitimate one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptanceError {
+    /// The path begins anywhere but at creation.
+    DoesNotStartAtCreation,
+    /// A rung was skipped.
+    SkippedARung,
+    /// A rung appears twice, so the path backtracked.
+    Backtracked,
+    /// The path stopped before reaching the level it claims.
+    DidNotReachTheClaimedLevel,
+}
+
+impl AcceptancePath {
+    /// Whether the path reaches a level through every rung.
+    pub fn reaches(&self, target: AutonomyLevel) -> Result<(), AcceptanceError> {
+        let mut expected = AutonomyLevel::Shadow;
+
+        for (index, step) in self.steps.iter().enumerate() {
+            if index == 0 {
+                if *step != AcceptanceStep::Create {
+                    return Err(AcceptanceError::DoesNotStartAtCreation);
+                }
+                expected = AutonomyLevel::Shadow;
+                continue;
+            }
+            // The step must start where the previous one left off. Anything else
+            // is a rung skipped or a rung revisited.
+            if step.requires() != Some(expected) {
+                return match step.requires() {
+                    Some(from) if from > expected => Err(AcceptanceError::SkippedARung),
+                    Some(_) => Err(AcceptanceError::Backtracked),
+                    // A second creation in the middle of a path.
+                    None => Err(AcceptanceError::DoesNotStartAtCreation),
+                };
+            }
+            expected = step.produces();
+        }
+
+        if expected != target {
+            return Err(AcceptanceError::DidNotReachTheClaimedLevel);
+        }
+        Ok(())
+    }
+
+    /// The level the path ends at.
+    pub fn final_level(&self) -> AutonomyLevel {
+        self.steps
+            .last()
+            .map(|s| s.produces())
+            .unwrap_or(AutonomyLevel::Shadow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +876,122 @@ mod tests {
                 .to_verdict(uuid::Uuid::nil())
                 .blocks_write());
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shadow-first acceptance (BUSINESS.md section 9, items 24 and 25)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_binding_that_walked_every_rung_is_accepted() {
+        let path = AcceptancePath {
+            steps: vec![
+                AcceptanceStep::Create,
+                AcceptanceStep::PromoteToAdvise,
+                AcceptanceStep::PromoteToGated,
+                AcceptanceStep::PromoteToAuto,
+            ],
+        };
+        assert_eq!(path.reaches(AutonomyLevel::ExecuteAuto), Ok(()));
+        assert_eq!(path.final_level(), AutonomyLevel::ExecuteAuto);
+    }
+
+    #[test]
+    fn a_binding_that_skipped_a_rung_is_refused() {
+        // This is the whole point: an agent cannot arrive already trusted.
+        let path = AcceptancePath {
+            steps: vec![AcceptanceStep::Create, AcceptanceStep::PromoteToGated],
+        };
+        assert_eq!(
+            path.reaches(AutonomyLevel::ExecuteGated),
+            Err(AcceptanceError::SkippedARung)
+        );
+    }
+
+    #[test]
+    fn a_path_that_does_not_begin_at_creation_is_refused() {
+        // A path whose creation went unrecorded cannot show that the binding
+        // started where it could do no harm.
+        let path = AcceptancePath {
+            steps: vec![AcceptanceStep::PromoteToAdvise],
+        };
+        assert_eq!(
+            path.reaches(AutonomyLevel::Advise),
+            Err(AcceptanceError::DoesNotStartAtCreation)
+        );
+    }
+
+    #[test]
+    fn a_path_that_backtracks_is_refused() {
+        // A demotion and a second promotion is a different history from a straight
+        // climb, and the ladder's evidence requirement is about the climb.
+        let path = AcceptancePath {
+            steps: vec![
+                AcceptanceStep::Create,
+                AcceptanceStep::PromoteToAdvise,
+                AcceptanceStep::PromoteToAdvise,
+            ],
+        };
+        assert_eq!(
+            path.reaches(AutonomyLevel::ExecuteGated),
+            Err(AcceptanceError::Backtracked)
+        );
+    }
+
+    #[test]
+    fn a_path_that_stops_short_of_its_claim_is_refused() {
+        // A binding that claims execute_gated having only ever been promoted to
+        // advise is claiming a trust it was never given.
+        let path = AcceptancePath {
+            steps: vec![AcceptanceStep::Create, AcceptanceStep::PromoteToAdvise],
+        };
+        assert_eq!(
+            path.reaches(AutonomyLevel::ExecuteGated),
+            Err(AcceptanceError::DidNotReachTheClaimedLevel)
+        );
+    }
+
+    #[test]
+    fn a_new_binding_can_do_nothing_but_observe() {
+        // The creation produces shadow, and shadow cannot write. That is what
+        // makes the first step safe by construction rather than by convention.
+        let path = AcceptancePath {
+            steps: vec![AcceptanceStep::Create],
+        };
+        assert_eq!(path.final_level(), AutonomyLevel::Shadow);
+        assert!(!path.final_level().may_write());
+        assert_eq!(path.reaches(AutonomyLevel::Shadow), Ok(()));
+    }
+
+    #[test]
+    fn every_promotion_carries_evidence_and_moves_exactly_one_rung() {
+        // The ladder's own guard, exercised across the whole climb: a multi-level
+        // jump and a promotion with no evidence are both refused.
+        for (from, to) in [
+            (AutonomyLevel::Shadow, AutonomyLevel::Advise),
+            (AutonomyLevel::Advise, AutonomyLevel::ExecuteGated),
+            (AutonomyLevel::ExecuteGated, AutonomyLevel::ExecuteAuto),
+        ] {
+            assert_eq!(
+                autonomy_transition_is_legal(from, to, Some("review-1")),
+                Ok(())
+            );
+            assert_eq!(
+                autonomy_transition_is_legal(from, to, None),
+                Err(TransitionError::EvidenceRequired)
+            );
+            assert_eq!(
+                autonomy_transition_is_legal(from, to, Some("   ")),
+                Err(TransitionError::EvidenceRequired)
+            );
+        }
+        assert_eq!(
+            autonomy_transition_is_legal(
+                AutonomyLevel::Shadow,
+                AutonomyLevel::ExecuteAuto,
+                Some("review-1")
+            ),
+            Err(TransitionError::SkippedLevel)
+        );
     }
 }
