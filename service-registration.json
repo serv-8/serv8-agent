@@ -1,0 +1,20 @@
+{
+  "vertical": "serv8",
+  "services": [
+    {
+      "service_type": "serv8:agent",
+      "binary": "serv8-agent",
+      "subdomain": "agent",
+      "health_path": "/v1/health",
+      "exposure": "internal",
+      "start_priority": 10,
+      "telemetry_property": {
+        "slug": "agent",
+        "name": "Serv8:Agent Telemetry"
+      },
+      "extra_env": {
+        "SERV8_AGENT_BINDING_CACHE_TTL_SECONDS": "30"
+      }
+    }
+  ]
+}

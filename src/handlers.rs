@@ -1,0 +1,1121 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Serv8:Agent
+// SPDX-License-Identifier: Apache-2.0
+
+//! HTTP surface for Serv8:Agent (`DESIGN.md` section 4).
+//!
+//! Three audiences, one gate each: user and machine callers on `/v1/...` gated
+//! by Shield; the two machine-only hot paths on `/v1/bindings/resolve` and
+//! `/v1/gate/evaluate`; and the admin read surface.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use serv8::agent::contracts::{events, BindingResolution, DenyReason, GateRequest, ParkReason};
+
+use crate::config::AgentConfig;
+use crate::domain::{self, Decision, GateInputs};
+use crate::store;
+
+/// Shared handler state.
+#[derive(Clone)]
+pub struct AppState {
+    /// Governance configuration.
+    pub config: Arc<AgentConfig>,
+    /// The capped pool, owned by the shell.
+    pub pool: PgPool,
+    /// The ShellConfig, needed for token verification.
+    pub shell_config: Arc<sentin8::shell::ShellConfig>,
+    /// Workload registry for the certificate-first path.
+    pub workload_registry: sentin8::auth::workload_registry::WorkloadMap,
+    /// The Shield policy engine.
+    pub policy: Arc<sentin8::shield::PolicyEngine>,
+    /// The shared policy admin surface.
+    pub admin: sentin8::shield::admin::SharedAdminState,
+    /// The process-local binding cache, refreshed on the binding-changed event.
+    pub binding_cache: Arc<crate::server::BindingCache>,
+}
+
+impl sentin8::shield::admin::HasPolicyAdmin for AppState {
+    fn policy_admin(&self) -> &sentin8::shield::admin::SharedAdminState {
+        &self.admin
+    }
+}
+
+/// Standard database error mapping - never leaks SQL internals.
+fn err_db<E>(_e: E) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "database error".to_string(),
+    )
+}
+
+/// Liveness probe.
+#[utoipa::path(get, path = "/v1/health", tag = "health",
+    responses((status = 200, description = "Service is alive")))]
+pub async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "service": "serv8:agent" }))
+}
+
+// ---------------------------------------------------------------------------
+// Processes and owners
+// ---------------------------------------------------------------------------
+
+/// A process as the API exposes it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProcessView {
+    /// The process.
+    pub id: Uuid,
+    /// The FitSM code.
+    pub code: String,
+    /// The display name.
+    pub name: String,
+    /// The parent process, when this is a child.
+    pub parent_id: Option<Uuid>,
+    /// The accountable human.
+    pub owner_sub: Option<String>,
+    /// The backup owner.
+    pub backup_sub: Option<String>,
+}
+
+/// List every process with its owner.
+///
+/// A process with no owner is returned as such rather than being hidden: the
+/// governance surface must show an ownerless process, because that is the
+/// condition the system refuses to bind an agent against.
+#[utoipa::path(get, path = "/v1/processes", tag = "processes",
+    responses((status = 200, description = "Processes with owners")),
+    security(("serv8:agent:process:read" = [])))]
+pub async fn list_processes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProcessView>>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:process:read"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+    let rows = store::list_processes(&mut conn, env_id)
+        .await
+        .map_err(err_db)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|p| ProcessView {
+                id: p.id,
+                code: p.code,
+                name: p.name,
+                parent_id: p.parent_id,
+                owner_sub: p.owner_sub,
+                backup_sub: p.backup_sub,
+            })
+            .collect(),
+    ))
+}
+
+/// The body for assigning a process owner.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetOwnerRequest {
+    /// The human who is accountable.
+    pub owner_sub: String,
+    /// The human who covers an absence.
+    pub backup_sub: Option<String>,
+}
+
+/// Assign a process owner.
+///
+/// An owner must be a person. A subject that authenticates only as a machine
+/// workload is refused, because an agent is never a process owner
+/// (`DESIGN.md` section 8 invariant 2).
+#[utoipa::path(put, path = "/v1/processes/{id}/owner", tag = "processes",
+    request_body = SetOwnerRequest,
+    params(("id" = Uuid, Path, description = "Process id")),
+    responses(
+        (status = 204, description = "Owner recorded"),
+        (status = 400, description = "The subject is not a person"),
+        (status = 404, description = "No such process"),
+    ),
+    security(("serv8:agent:owner:write" = [])))]
+pub async fn set_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(process_id): Path<Uuid>,
+    Json(req): Json<SetOwnerRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:owner:write"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    // An M2M-shaped subject is refused here as well as at the gate, so the
+    // refusal is a typed 400 rather than a confusing authorization failure.
+    for subject in [Some(req.owner_sub.as_str()), req.backup_sub.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if subject.trim_start().starts_with("m2m-") || subject.trim().is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "an owner must be a named human; a machine workload cannot own a process".into(),
+            ));
+        }
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // Confirm the process exists in this environment before writing, so a
+    // mistyped id is a 404 rather than an owner row nobody can see.
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM agent.processes WHERE env_id = $1 AND id = $2")
+            .bind(env_id)
+            .bind(process_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(err_db)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such process".to_string()));
+    }
+
+    store::set_owner(
+        &mut conn,
+        env_id,
+        process_id,
+        &req.owner_sub,
+        req.backup_sub.as_deref(),
+    )
+    .await
+    .map_err(err_db)?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Bindings
+// ---------------------------------------------------------------------------
+
+/// A binding as the API exposes it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BindingView {
+    /// The binding.
+    pub id: Uuid,
+    /// The process code it belongs to.
+    pub process_code: String,
+    /// The agent.
+    pub agent_name: String,
+    /// The autonomy level.
+    pub autonomy: String,
+    /// Whether it is in force.
+    pub state: String,
+    /// Confidence threshold in basis points.
+    pub confidence_threshold_bp: Option<i16>,
+    /// Spend threshold.
+    pub spend_threshold: Option<String>,
+    /// The gated risk classes.
+    pub gated_risk_classes: serde_json::Value,
+}
+
+/// The body for creating a binding.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateBindingRequest {
+    /// The FitSM process code the agent executes.
+    pub process_code: String,
+    /// The agent's name on the platform plane.
+    pub agent_name: String,
+    /// Confidence threshold in basis points.
+    pub confidence_threshold_bp: Option<i16>,
+    /// Spend threshold.
+    pub spend_threshold: Option<String>,
+    /// The risk classes that always park.
+    #[serde(default)]
+    pub gated_risk_classes: Vec<String>,
+}
+
+/// List bindings.
+///
+/// # Errors
+///
+/// Propagates a database failure and the authorization verdict.
+#[utoipa::path(get, path = "/v1/bindings", tag = "bindings",
+    responses((status = 200, description = "Bindings")),
+    security(("serv8:agent:binding:read" = [])))]
+pub async fn list_bindings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BindingView>>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:binding:read"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let rows = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            String,
+            String,
+            String,
+            Option<i16>,
+            Option<String>,
+            serde_json::Value,
+        ),
+    >(
+        r#"SELECT b.id, p.code, b.agent_name, b.autonomy, b.state,
+                  b.confidence_threshold_bp, b.spend_threshold::text, b.gated_risk_classes
+           FROM agent.agent_bindings b
+           JOIN agent.processes p ON p.id = b.process_id AND p.env_id = b.env_id
+           WHERE b.env_id = $1
+           ORDER BY p.code, b.agent_name"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, process_code, agent_name, autonomy, state, bp, spend, gated)| BindingView {
+                    id,
+                    process_code,
+                    agent_name,
+                    autonomy,
+                    state,
+                    confidence_threshold_bp: bp,
+                    spend_threshold: spend,
+                    gated_risk_classes: gated,
+                },
+            )
+            .collect(),
+    ))
+}
+
+/// Create a binding.
+///
+/// The binding is always created at `shadow`. Promotion is a separate,
+/// evidenced, owner-decided action; there is no create-time autonomy and no
+/// default above shadow (`DESIGN.md` section 8 invariant 10).
+#[utoipa::path(post, path = "/v1/bindings", tag = "bindings",
+    request_body = CreateBindingRequest,
+    responses(
+        (status = 201, description = "Binding created at shadow"),
+        (status = 422, description = "The process has no owner"),
+    ),
+    security(("serv8:agent:binding:write" = [])))]
+pub async fn create_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBindingRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:binding:write"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let Some(process_id) = store::find_process_by_code(&mut conn, env_id, &req.process_code)
+        .await
+        .map_err(err_db)?
+    else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "process '{}' is not registered in this environment",
+                req.process_code
+            ),
+        ));
+    };
+
+    // A binding on an ownerless process is the defect the trigger also refuses;
+    // checking here turns it into a clear 422 instead of a constraint error.
+    if store::resolve_owner(&mut conn, env_id, process_id)
+        .await
+        .map_err(err_db)?
+        .is_none()
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the process has no owner; an agent cannot be bound to an ownerless process".into(),
+        ));
+    }
+
+    let gated = serde_json::to_value(&req.gated_risk_classes).unwrap_or(serde_json::json!([]));
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO agent.agent_bindings
+             (env_id, process_id, agent_name, autonomy, state,
+              confidence_threshold_bp, spend_threshold, gated_risk_classes)
+           VALUES ($1, $2, $3, 'shadow', 'enabled', $4, $5, $6)
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(process_id)
+    .bind(&req.agent_name)
+    .bind(req.confidence_threshold_bp)
+    .bind(&req.spend_threshold)
+    .bind(&gated)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    state.binding_cache.invalidate(env_id, &req.agent_name);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": id, "autonomy": "shadow" })),
+    ))
+}
+
+/// The body for an autonomy decision.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TransitionRequest {
+    /// The evidence reference a promotion must carry.
+    pub evidence_ref: Option<String>,
+}
+
+/// Promote a binding one step.
+#[utoipa::path(post, path = "/v1/bindings/{id}/promote", tag = "bindings",
+    request_body = TransitionRequest,
+    params(("id" = Uuid, Path, description = "Binding id")),
+    responses(
+        (status = 200, description = "Promoted"),
+        (status = 422, description = "Illegal transition or missing evidence"),
+    ),
+    security(("serv8:agent:binding:promote" = [])))]
+pub async fn promote_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(binding_id): Path<Uuid>,
+    Json(req): Json<TransitionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    transition(state, headers, binding_id, true, req.evidence_ref).await
+}
+
+/// Demote a binding any number of steps.
+#[utoipa::path(post, path = "/v1/bindings/{id}/demote", tag = "bindings",
+    request_body = TransitionRequest,
+    params(("id" = Uuid, Path, description = "Binding id")),
+    responses((status = 200, description = "Demoted")),
+    security(("serv8:agent:binding:demote" = [])))]
+pub async fn demote_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(binding_id): Path<Uuid>,
+    Json(req): Json<TransitionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    transition(state, headers, binding_id, false, req.evidence_ref).await
+}
+
+/// Suspend a binding. Every write from the agent is refused until reinstated.
+#[utoipa::path(post, path = "/v1/bindings/{id}/suspend", tag = "bindings",
+    request_body = TransitionRequest,
+    params(("id" = Uuid, Path, description = "Binding id")),
+    responses((status = 200, description = "Suspended")),
+    security(("serv8:agent:binding:suspend" = [])))]
+pub async fn suspend_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(binding_id): Path<Uuid>,
+    Json(req): Json<TransitionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:binding:suspend"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let (agent_name, current): (String, String) = sqlx::query_as(
+        r#"UPDATE agent.agent_bindings
+           SET state = 'suspended', updated_at = now()
+           WHERE env_id = $1 AND id = $2
+           RETURNING agent_name,
+                     (SELECT autonomy FROM agent.agent_bindings WHERE id = $2)"#,
+    )
+    .bind(env_id)
+    .bind(binding_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::RowNotFound => (StatusCode::NOT_FOUND, "no such binding".to_string()),
+        other => err_db(other),
+    })?;
+
+    record_history(
+        &mut conn,
+        env_id,
+        binding_id,
+        &current,
+        "suspended",
+        &a.claims.sub,
+        req.evidence_ref.as_deref().unwrap_or("suspension"),
+    )
+    .await
+    .map_err(err_db)?;
+
+    state.binding_cache.invalidate(env_id, &agent_name);
+
+    Ok(Json(serde_json::json!({ "state": "suspended" })))
+}
+
+async fn transition(
+    state: AppState,
+    headers: HeaderMap,
+    binding_id: Uuid,
+    up: bool,
+    evidence_ref: Option<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let scope = if up {
+        "serv8:agent:binding:promote"
+    } else {
+        "serv8:agent:binding:demote"
+    };
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new(scope),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    // Read the binding and confirm the caller owns its process. Ownership is
+    // the authority here: a promotion by anyone else is a 403 even with the
+    // scope, because the owner is the accountable person (BR-GOV-01).
+    let row = sqlx::query_as::<_, (String, String, Uuid)>(
+        r#"SELECT b.agent_name, b.autonomy, b.process_id
+           FROM agent.agent_bindings b
+           WHERE b.env_id = $1 AND b.id = $2"#,
+    )
+    .bind(env_id)
+    .bind(binding_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    let Some((agent_name, current, process_id)) = row else {
+        return Err((StatusCode::NOT_FOUND, "no such binding".to_string()));
+    };
+
+    let owner = store::resolve_owner(&mut conn, env_id, process_id)
+        .await
+        .map_err(err_db)?;
+    if owner.as_deref() != Some(a.claims.sub.as_str()) && !a.is_platform_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the process owner may change an agent's autonomy".to_string(),
+        ));
+    }
+
+    let current_level = parse_level(&current);
+    let target = if up {
+        current_level.next_up().ok_or_else(|| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "already at the top of the ladder".to_string(),
+            )
+        })?
+    } else {
+        // Demotion drops to the level below; `shadow` is the floor and a
+        // demotion from it means "suspend", which has its own endpoint.
+        match current_level {
+            serv8::agent::contracts::AutonomyLevel::ExecuteAuto => {
+                serv8::agent::contracts::AutonomyLevel::ExecuteGated
+            }
+            serv8::agent::contracts::AutonomyLevel::ExecuteGated => {
+                serv8::agent::contracts::AutonomyLevel::Advise
+            }
+            _ => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "already at the bottom of the ladder; suspend instead".to_string(),
+                ))
+            }
+        }
+    };
+
+    domain::autonomy_transition_is_legal(current_level, target, evidence_ref.as_deref())
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.code().to_string()))?;
+
+    let target_raw = level_to_str(target);
+    sqlx::query(
+        r#"UPDATE agent.agent_bindings
+           SET autonomy = $3, updated_at = now()
+           WHERE env_id = $1 AND id = $2"#,
+    )
+    .bind(env_id)
+    .bind(binding_id)
+    .bind(target_raw)
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    record_history(
+        &mut conn,
+        env_id,
+        binding_id,
+        &current,
+        target_raw,
+        &a.claims.sub,
+        evidence_ref.as_deref().unwrap_or("demotion"),
+    )
+    .await
+    .map_err(err_db)?;
+
+    // Publish the change so every domain service's cache refreshes, and
+    // invalidate locally at once.
+    let payload = serde_json::json!({
+        "agent_name": agent_name,
+        "from": current,
+        "to": target_raw,
+        "decided_by": a.claims.sub,
+        "evidence_ref": evidence_ref,
+    });
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *conn,
+        env_id,
+        "serv8-agent",
+        events::AUTONOMY_CHANGED,
+        &payload,
+    )
+    .await
+    .map_err(err_db)?;
+
+    state.binding_cache.invalidate(env_id, &agent_name);
+
+    Ok(Json(serde_json::json!({
+        "agent_name": agent_name,
+        "autonomy": target_raw,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_history(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    binding_id: Uuid,
+    from_level: &str,
+    to_level: &str,
+    decided_by: &str,
+    evidence_ref: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"INSERT INTO agent.autonomy_history
+             (env_id, binding_id, from_level, to_level, decided_by, evidence_ref)
+           VALUES ($1, $2, $3, $4, $5, $6)"#,
+    )
+    .bind(env_id)
+    .bind(binding_id)
+    .bind(from_level)
+    .bind(to_level)
+    .bind(decided_by)
+    .bind(evidence_ref)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+}
+
+fn parse_level(raw: &str) -> serv8::agent::contracts::AutonomyLevel {
+    use serv8::agent::contracts::AutonomyLevel;
+    match raw {
+        "advise" => AutonomyLevel::Advise,
+        "execute_gated" => AutonomyLevel::ExecuteGated,
+        "execute_auto" => AutonomyLevel::ExecuteAuto,
+        _ => AutonomyLevel::Shadow,
+    }
+}
+
+fn level_to_str(level: serv8::agent::contracts::AutonomyLevel) -> &'static str {
+    use serv8::agent::contracts::AutonomyLevel;
+    match level {
+        AutonomyLevel::Shadow => "shadow",
+        AutonomyLevel::Advise => "advise",
+        AutonomyLevel::ExecuteGated => "execute_gated",
+        AutonomyLevel::ExecuteAuto => "execute_auto",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding resolution - the hot read
+// ---------------------------------------------------------------------------
+
+/// Resolve an agent's binding for this environment.
+///
+/// The domain services call this before a gated write and cache the answer.
+/// A missing binding is a `404` here and a denial at the caller; it is never a
+/// default.
+#[utoipa::path(get, path = "/v1/bindings/resolve", tag = "bindings",
+    params(("agent" = String, Query, description = "Agent name")),
+    responses(
+        (status = 200, description = "The binding"),
+        (status = 404, description = "No binding for this agent"),
+    ),
+    security(("serv8:agent:internal:resolve" = [])))]
+pub async fn resolve_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ResolveQuery>,
+) -> Result<Json<BindingResolution>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:internal:resolve"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    if let Some(hit) =
+        state
+            .binding_cache
+            .get(env_id, &q.agent, state.config.binding_cache_ttl_secs)
+    {
+        return Ok(Json(hit));
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let Some(row) = store::find_binding(&mut conn, env_id, &q.agent)
+        .await
+        .map_err(err_db)?
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("agent '{}' has no binding in this environment", q.agent),
+        ));
+    };
+
+    // An ownerless process cannot serve a binding: the trigger prevents this
+    // state, and the check here keeps the contract honest if a row outlived its
+    // owner.
+    let Some(owner) = store::resolve_owner(&mut conn, env_id, row.process_id)
+        .await
+        .map_err(err_db)?
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "the agent's process has no owner".to_string(),
+        ));
+    };
+
+    let resolution = row.to_resolution(owner);
+    state.binding_cache.insert(
+        env_id,
+        &q.agent,
+        resolution.clone(),
+        state.config.binding_cache_ttl_secs,
+    );
+
+    Ok(Json(resolution))
+}
+
+/// The query for a binding resolution.
+#[derive(Debug, Deserialize)]
+pub struct ResolveQuery {
+    /// The agent name.
+    pub agent: String,
+}
+
+// ---------------------------------------------------------------------------
+// Gate evaluation - the enforcement call
+// ---------------------------------------------------------------------------
+
+/// The gate evaluation request as the API accepts it.
+///
+/// This mirrors `serv8::agent::contracts::GateRequest` on the wire. The
+/// separate type exists so the OpenAPI document is generated from a local
+/// schema without making the shared contracts crate depend on the documentation
+/// library.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct GateRequestBody {
+    /// The agent asking.
+    pub agent_name: String,
+    /// The domain action, for the ledger.
+    pub action: String,
+    /// The risk class the owning service assigned to the action.
+    pub risk_class: String,
+    /// The run's recorded confidence in basis points. Absent parks.
+    pub confidence_bp: Option<u16>,
+    /// The spend this action commits, when it commits any.
+    pub spend_amount: Option<String>,
+    /// The record the action targets.
+    pub record_ref: String,
+    /// Idempotency key, derived from the run and tool call.
+    pub idempotency_key: String,
+}
+
+/// The gate verdict as the API returns it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GateVerdictBody {
+    /// `allow`, `park` or `deny`.
+    pub result: String,
+    /// Which bound tripped, for a park.
+    pub reason: Option<String>,
+    /// The decision record a parked approval will apply to.
+    pub gate_decision_id: Option<Uuid>,
+}
+
+/// Evaluate a gate and record the verdict.
+///
+/// Every call produces exactly one ledger row, whether it allowed, parked or
+/// denied. A park carries the decision id the approval will apply to.
+#[utoipa::path(post, path = "/v1/gate/evaluate", tag = "gate",
+    request_body = GateRequestBody,
+    responses(
+        (status = 200, description = "The verdict", body = GateVerdictBody),
+        (status = 409, description = "No binding or no owner: the write is refused"),
+    ),
+    security(("serv8:agent:internal:gate" = [])))]
+pub async fn evaluate_gate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GateRequestBody>,
+) -> Result<Json<GateVerdictBody>, (StatusCode, String)> {
+    let req = GateRequest {
+        agent_name: body.agent_name,
+        action: body.action,
+        risk_class: parse_risk_class(&body.risk_class),
+        confidence_bp: body.confidence_bp,
+        spend_amount: body.spend_amount,
+        record_ref: body.record_ref,
+        idempotency_key: body.idempotency_key,
+    };
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:internal:gate"),
+    )
+    .await?;
+    let env_id = crate::auth::require_env(&a)?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let risk_class = serde_json::to_value(&req.risk_class)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // No binding, or a binding whose process has no owner, denies and is
+    // recorded as such. Both are fail-closed outcomes, never an allow.
+    let binding = store::find_binding(&mut conn, env_id, &req.agent_name)
+        .await
+        .map_err(err_db)?;
+    let Some(binding) = binding else {
+        let id = store::insert_gate_decision(
+            &mut conn,
+            env_id,
+            &store::GateDecisionRecord {
+                binding_id: None,
+                agent_name: &req.agent_name,
+                action: &req.action,
+                risk_class: &risk_class,
+                confidence_bp: req.confidence_bp.map(i32::from),
+                spend_amount: req.spend_amount.as_deref(),
+                result: "deny",
+                reason: Some("no_binding"),
+                record_ref: &req.record_ref,
+                idempotency_key: &req.idempotency_key,
+                due_at: None,
+            },
+        )
+        .await
+        .map_err(err_db)?;
+        return Ok(Json(GateVerdictBody {
+            result: "deny".to_string(),
+            reason: Some("no_binding".to_string()),
+            gate_decision_id: Some(id),
+        }));
+    };
+
+    let owner = store::resolve_owner(&mut conn, env_id, binding.process_id)
+        .await
+        .map_err(err_db)?;
+    let Some(owner) = owner else {
+        let id = store::insert_gate_decision(
+            &mut conn,
+            env_id,
+            &store::GateDecisionRecord {
+                binding_id: Some(binding.id),
+                agent_name: &req.agent_name,
+                action: &req.action,
+                risk_class: &risk_class,
+                confidence_bp: req.confidence_bp.map(i32::from),
+                spend_amount: req.spend_amount.as_deref(),
+                result: "deny",
+                reason: Some("no_owner"),
+                record_ref: &req.record_ref,
+                idempotency_key: &req.idempotency_key,
+                due_at: None,
+            },
+        )
+        .await
+        .map_err(err_db)?;
+        return Ok(Json(GateVerdictBody {
+            result: "deny".to_string(),
+            reason: Some("no_owner".to_string()),
+            gate_decision_id: Some(id),
+        }));
+    };
+
+    let resolution = binding.to_resolution(owner);
+    let inputs = GateInputs {
+        risk_class: req.risk_class.clone(),
+        confidence_bp: req.confidence_bp,
+        spend_minor: req
+            .spend_amount
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|v| (v * 100.0).round() as i64),
+    };
+    let decision = domain::evaluate(&resolution, &inputs);
+
+    let (result, reason) = match &decision {
+        Decision::Allow => ("allow", None),
+        Decision::Park(p) => ("park", Some(park_reason_str(*p))),
+        Decision::Deny(d) => ("deny", Some(deny_reason_str(*d))),
+    };
+    let due_at = match decision {
+        Decision::Park(_) => Some(
+            chrono::Utc::now() + chrono::Duration::minutes(state.config.decision_deadline_minutes),
+        ),
+        _ => None,
+    };
+
+    let id = store::insert_gate_decision(
+        &mut conn,
+        env_id,
+        &store::GateDecisionRecord {
+            binding_id: Some(binding.id),
+            agent_name: &req.agent_name,
+            action: &req.action,
+            risk_class: &risk_class,
+            confidence_bp: req.confidence_bp.map(i32::from),
+            spend_amount: req.spend_amount.as_deref(),
+            result,
+            reason,
+            record_ref: &req.record_ref,
+            idempotency_key: &req.idempotency_key,
+            due_at,
+        },
+    )
+    .await
+    .map_err(err_db)?;
+
+    if matches!(decision, Decision::Park(_)) {
+        let payload = serde_json::json!({
+            "gate_decision_id": id,
+            "agent_name": req.agent_name,
+            "record_ref": req.record_ref,
+            "risk_class": risk_class,
+            "reason": reason,
+            "due_at": due_at,
+        });
+        sentin8::bus::outbox::insert_outbox_row(
+            &mut *conn,
+            env_id,
+            "serv8-agent",
+            events::GATE_TRIPPED,
+            &payload,
+        )
+        .await
+        .map_err(err_db)?;
+    }
+
+    let (park_id, park_reason) = match &decision {
+        Decision::Park(p) => (Some(id), Some(park_reason_str(*p).to_string())),
+        _ => (None, None),
+    };
+    Ok(Json(GateVerdictBody {
+        result: result.to_string(),
+        reason: park_reason.or_else(|| reason.map(str::to_string)),
+        gate_decision_id: park_id,
+    }))
+}
+
+fn parse_risk_class(raw: &str) -> serv8::agent::contracts::RiskClass {
+    use serv8::agent::contracts::RiskClass;
+    match raw {
+        "read" => RiskClass::Read,
+        "write" => RiskClass::Write,
+        "financial" => RiskClass::Financial,
+        "production" => RiskClass::Production,
+        "identity" => RiskClass::Identity,
+        "security" => RiskClass::Security,
+        other => RiskClass::Other(other.to_string()),
+    }
+}
+
+fn park_reason_str(p: ParkReason) -> &'static str {
+    match p {
+        ParkReason::Confidence => "confidence",
+        ParkReason::Spend => "spend",
+        ParkReason::RiskClass => "risk_class",
+    }
+}
+
+fn deny_reason_str(d: DenyReason) -> &'static str {
+    match d {
+        DenyReason::NoBinding => "no_binding",
+        DenyReason::NoOwner => "no_owner",
+        DenyReason::Suspended => "suspended",
+        DenyReason::AutonomyTooLow => "autonomy_too_low",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate ledger
+// ---------------------------------------------------------------------------
+
+/// The ledger query.
+#[derive(Debug, Deserialize)]
+pub struct LedgerQuery {
+    /// Filter to one agent.
+    pub agent: Option<String>,
+    /// Page size, capped.
+    pub limit: Option<i64>,
+}
+
+/// Read the gate ledger.
+#[utoipa::path(get, path = "/v1/gate/decisions", tag = "gate",
+    params(
+        ("agent" = Option<String>, Query, description = "Filter to one agent"),
+        ("limit" = Option<i64>, Query, description = "Page size, capped at 500"),
+    ),
+    responses((status = 200, description = "Gate decisions, newest first")),
+    security(("serv8:agent:gate:read" = [])))]
+pub async fn list_gate_decisions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LedgerQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
+    let a =
+        crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
+            .await?;
+    let env_id = crate::auth::require_env(&a)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("serv8:agent:gate:read"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    store::set_tenant_context(&mut conn, env_id, &a)
+        .await
+        .map_err(err_db)?;
+
+    let rows = store::list_gate_decisions(
+        &mut conn,
+        env_id,
+        q.agent.as_deref(),
+        q.limit.unwrap_or(100),
+    )
+    .await
+    .map_err(err_db)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "agent_name": r.agent_name,
+                    "action": r.action,
+                    "risk_class": r.risk_class,
+                    "confidence_bp": r.confidence_bp,
+                    "spend_amount": r.spend_amount,
+                    "result": r.result,
+                    "reason": r.reason,
+                    "record_ref": r.record_ref,
+                    "candidate_group": r.candidate_group,
+                    "claimed_by": r.claimed_by,
+                    "decided_by": r.decided_by,
+                    "due_at": r.due_at,
+                    "at": r.at,
+                })
+            })
+            .collect(),
+    ))
+}

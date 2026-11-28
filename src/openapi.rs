@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Serv8:Agent
+// SPDX-License-Identifier: Apache-2.0
+
+//! OpenAPI document for Serv8:Agent.
+
+use utoipa::OpenApi;
+
+/// The assembled OpenAPI document.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Serv8:Agent",
+        description = "Governance for the serv8 vertical: the fourteen process \
+                       owners, the agent bindings and their autonomy ladder, \
+                       and the gate ledger every domain service consults.",
+        license(name = "Apache-2.0")
+    ),
+    paths(
+        crate::handlers::health,
+        crate::handlers::list_processes,
+        crate::handlers::set_owner,
+        crate::handlers::list_bindings,
+        crate::handlers::create_binding,
+        crate::handlers::promote_binding,
+        crate::handlers::demote_binding,
+        crate::handlers::suspend_binding,
+        crate::handlers::resolve_binding,
+        crate::handlers::evaluate_gate,
+        crate::handlers::list_gate_decisions
+    ),
+    components(schemas(
+        crate::handlers::ProcessView,
+        crate::handlers::BindingView,
+        crate::handlers::SetOwnerRequest,
+        crate::handlers::CreateBindingRequest,
+        crate::handlers::TransitionRequest,
+        crate::handlers::GateRequestBody,
+        crate::handlers::GateVerdictBody,
+    )),
+    tags(
+        (name = "health", description = "Liveness"),
+        (name = "processes", description = "Process ownership"),
+        (name = "bindings", description = "Agent bindings and the autonomy ladder"),
+        (name = "gate", description = "Gate evaluation and the decision ledger"),
+    )
+)]
+pub struct AgentOpenApi;
+
+/// Serialize the OpenAPI document for the registration dump.
+///
+/// Returns `Value::Null` rather than panicking: this runs inside the CLI's
+/// `--print-registration` path, where a panic would surface as an opaque process
+/// crash instead of a diagnosable error.
+pub fn dump() -> serde_json::Value {
+    use utoipa::OpenApi as _;
+    serde_json::to_value(AgentOpenApi::openapi()).unwrap_or(serde_json::Value::Null)
+}

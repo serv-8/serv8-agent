@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Serv8:Agent
+// SPDX-License-Identifier: Apache-2.0
+
+//! Service self-registration data for Serv8:Agent.
+//!
+//! Output via `--print-registration`. `sentin8-cli vertical enroll` runs the
+//! binary with this flag and provisions the platform and vertical rows from the
+//! emitted JSON. Nothing about serv8 is compiled into the platform.
+//!
+//! See `registry.md` and `DESIGN.md` section 4.
+
+use sentin8::registration::{
+    AdminScope, EventTriggerDecl, M2mGrant, PgRole, PolicySetDecl, Registration, SqlMigration,
+};
+
+const SQL_1_INIT: &str = include_str!("../sql/init.sql");
+
+const PG_ROLES: &[PgRole] = &[PgRole {
+    scope: "serv8:agent:read,serv8:agent:write",
+    role: "serv8_agent_service",
+    bypass_rls: false,
+    // Grants live in the serv8 vertical database only (database-per-vertical,
+    // schema-per-service). Every inter-service read goes through a public API or
+    // an event, so this list stays empty.
+    database: "serv8",
+    cross_schema_grants: &[],
+}];
+
+const ADMIN_SCOPES: &[AdminScope] = &[
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:process:read"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:process:write"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:owner:read"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:owner:write"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:binding:read"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:binding:write"),
+    // The owner-only transitions. These are granted to the process-owner role,
+    // not the admin role, because only the accountable person may move an
+    // agent's autonomy.
+    AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:binding:promote"),
+    AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:binding:demote"),
+    AdminScope::Tuple("serv8:agent:process-owner", "serv8:agent:binding:suspend"),
+    AdminScope::Tuple("serv8:agent:admin", "serv8:agent:gate:read"),
+    // The two machine-only hot paths. Granted to the domain-service workloads
+    // that call them; never reachable from the browser proxy.
+    AdminScope::Tuple("serv8:agent:service", "serv8:agent:internal:resolve"),
+    AdminScope::Tuple("serv8:agent:service", "serv8:agent:internal:gate"),
+];
+
+const M2M_GRANTS: &[M2mGrant] = &[
+    // The service's own client: produces its events and consumes the policy
+    // hot-reload stream.
+    M2mGrant {
+        workload: "serv8:agent",
+        scopes: &["sentin8:bus:produce", "sentin8:bus:consume"],
+    },
+    M2mGrant {
+        workload: "agent",
+        scopes: &["sentin8:bus:produce", "sentin8:bus:consume"],
+    },
+    // Shield hot-reload consumer.
+    M2mGrant {
+        workload: "serv8:agent-policy",
+        scopes: &["sentin8:bus:consume", "sentin8:stat:measure"],
+    },
+    M2mGrant {
+        workload: "agent-policy",
+        scopes: &["sentin8:bus:consume", "sentin8:stat:measure"],
+    },
+    // The audit spill-journal pusher the shell spawns.
+    M2mGrant {
+        workload: "agent-audit",
+        scopes: &["sentin8:sys:audit:write"],
+    },
+];
+
+const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
+    policy_set_name: "serv8-agent-authorization",
+    description: "Who may read governance, who may write it, and who may move an agent's autonomy.",
+    policies: r#"
+# Any authenticated caller in the environment may read the process register.
+permit(
+    principal,
+    action == Serv8Agent::Action::"serv8:agent:process:read",
+    resource
+) when {
+    principal.env_id == resource.env_id
+};
+
+# Governance mutation is an administrative action.
+permit(
+    principal,
+    action in [
+        Serv8Agent::Action::"serv8:agent:process:write",
+        Serv8Agent::Action::"serv8:agent:owner:write",
+        Serv8Agent::Action::"serv8:agent:binding:write",
+        Serv8Agent::Action::"serv8:agent:gate:read"
+    ],
+    resource
+) when {
+    principal.has_scope("serv8:agent:admin")
+};
+
+# Autonomy moves belong to the process owner, decided against the live role set.
+permit(
+    principal,
+    action in [
+        Serv8Agent::Action::"serv8:agent:binding:promote",
+        Serv8Agent::Action::"serv8:agent:binding:demote",
+        Serv8Agent::Action::"serv8:agent:binding:suspend"
+    ],
+    resource
+) when {
+    principal.has_scope("serv8:agent:process-owner")
+};
+"#,
+    schema: Some(
+        r#"entity Serv8Agent;
+action "serv8:agent:process:read" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:process:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:owner:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:binding:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:binding:promote" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:binding:demote" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:binding:suspend" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
+action "serv8:agent:gate:read" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };"#,
+    ),
+    mode: "enforced",
+    default_enabled: true,
+}];
+
+/// The event triggers this service consumes.
+///
+/// `serde_json::json!` is not callable in a `const`, so the slice is built once
+/// per process and leaked. Registration runs once, either at boot or under
+/// `--print-registration`, so the leak is bounded by construction.
+fn event_triggers() -> &'static [EventTriggerDecl] {
+    use std::sync::OnceLock;
+    static TRIGGERS: OnceLock<&'static [EventTriggerDecl]> = OnceLock::new();
+    TRIGGERS.get_or_init(|| {
+        let decls = vec![EventTriggerDecl {
+            // An environment gaining a service means governance may need new
+            // processes and bindings. This service consumes its own stream
+            // rather than routing the event through a function.
+            event_type: "sentin8:sys:service:updated",
+            target: serde_json::json!({ "kind": "direct" }),
+            consumer_group: "serv8-agent-env-init",
+            retry: serde_json::json!({ "max_retries": 5, "backoff": "exponential" }),
+        }];
+        Box::leak(decls.into_boxed_slice())
+    })
+}
+
+/// Print the registration JSON for the CLI.
+///
+/// `section` selects a fragment (`m2m_grants`, `admin_scopes`, ...).
+///
+/// # Errors
+///
+/// Propagates a serialization failure from the shared printer rather than
+/// emitting a partial document the CLI would act on.
+pub fn print(section: Option<String>) -> anyhow::Result<()> {
+    let reg = Registration {
+        service_type: "serv8:agent",
+        subdomain: "agent",
+        health_path: "/v1/health",
+        exposure: "internal",
+        admin_scopes: ADMIN_SCOPES,
+        error_codes: &[],
+        consent_providers: &[],
+        consent_flows: &[],
+        admin_ui: None,
+        sql_migrations: vec![SqlMigration {
+            version: 1,
+            name: "init",
+            sql: SQL_1_INIT,
+        }],
+        pg_roles: PG_ROLES,
+        policies: POLICIES,
+        relations: &[],
+        event_triggers: event_triggers(),
+        schedules: &[],
+        audit_findings: None,
+        service_actions: None,
+        m2m_grants: Some(M2M_GRANTS),
+        openapi_url: "/openapi.json",
+        openapi: crate::openapi::dump,
+    };
+    sentin8::registration::print_registration(section, &reg, crate::openapi::dump)
+}
