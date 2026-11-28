@@ -183,6 +183,126 @@ pub const REQUIRED_PROCESS_CODES: [&str; 14] = [
     "CSI",
 ];
 
+// ---------------------------------------------------------------------------
+// The capability intersection
+// ---------------------------------------------------------------------------
+
+/// What an agent may actually do, given everything that constrains it.
+///
+/// This is the intersection, not the union, of four independent grants: the
+/// scopes the token carries, the tools the agent's allowlist permits, the
+/// autonomy the binding has been promoted to, and the set of risk classes the
+/// binding has not been told to park. See `DESIGN.md` section 5.
+///
+/// The four are separate on purpose and each is owned by a different person: a
+/// token is issued by the identity plane, a tool allowlist is written by the
+/// agent's maintainer, an autonomy level is promoted by the process owner, and a
+/// gated risk class is a risk decision. Anything that widened one of them alone
+/// would be a way to grant a capability without the person who owns the relevant
+/// decision ever agreeing to it.
+///
+/// So widening one alone grants nothing, and that is the property the tests below
+/// establish. A caller with every scope in the world and no autonomy level above
+/// advise still cannot write; a caller at the top of the ladder with no scope
+/// still cannot write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capability {
+    /// Whether a write may happen at all.
+    pub may_write: bool,
+    /// Whether the write still needs a per-action approval.
+    pub needs_gate: bool,
+    /// Why the write is refused, when it is.
+    pub denial: Option<CapabilityDenial>,
+}
+
+/// Why the intersection refused a capability.
+///
+/// A local type rather than the contract's `DenyReason`: that vocabulary is the
+/// wire shape a domain service reads, and it names the four conditions the gate
+/// itself can fail on. A missing scope and a disallowed tool are refusals this
+/// function makes, not verdicts the gate issues, and widening the wire vocabulary
+/// to hold them would make every consumer learn about a check it never performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityDenial {
+    /// A binding-level refusal the contract already names.
+    Binding(DenyReason),
+    /// The token does not carry the scope the resource requires.
+    ScopeMissing,
+    /// The agent's allowlist does not include the tool.
+    ToolNotAllowed,
+}
+
+/// One input to the intersection.
+#[derive(Debug, Clone)]
+pub struct CapabilityInputs<'a> {
+    /// The binding, which carries the autonomy level and the gated classes.
+    pub binding: &'a BindingResolution,
+    /// The scopes the caller's token carries.
+    pub granted_scopes: &'a [&'a str],
+    /// The scope a write to this resource requires.
+    pub required_scope: &'a str,
+    /// The tool the caller wants to use.
+    pub tool: &'a str,
+    /// The tools the agent's allowlist permits.
+    pub allowed_tools: &'a [&'a str],
+    /// The risk class the owning service assigned.
+    pub risk_class: &'a RiskClass,
+}
+
+/// Compute what an agent may do.
+///
+/// Every check is a refusal, never a permission: the function starts from "no"
+/// and each input can only take away. That is what makes the four grants
+/// independent - none of them can restore a capability another has removed.
+pub fn capability(inputs: &CapabilityInputs<'_>) -> Capability {
+    // The binding's own structural state comes first: a suspended binding or an
+    // autonomy below the write floor refuses before anything else is consulted.
+    if let Some(denial) = inputs.binding.structural_denial() {
+        return Capability {
+            may_write: false,
+            needs_gate: false,
+            denial: Some(CapabilityDenial::Binding(denial)),
+        };
+    }
+
+    // The token's scope. Without it the caller is not authorised to touch this
+    // resource however senior they are.
+    if !inputs.granted_scopes.contains(&inputs.required_scope) {
+        return Capability {
+            may_write: false,
+            needs_gate: false,
+            denial: Some(CapabilityDenial::ScopeMissing),
+        };
+    }
+
+    // The tool allowlist. A tool the agent was not given is not a tool it may
+    // reach, even with the scope to call it: the allowlist is the maintainer's
+    // decision about what this agent is for.
+    if !inputs.allowed_tools.contains(&inputs.tool) {
+        return Capability {
+            may_write: false,
+            needs_gate: false,
+            denial: Some(CapabilityDenial::ToolNotAllowed),
+        };
+    }
+
+    // At this point the four grants agree a write may happen. Whether it needs a
+    // human is a separate question, and it is answered by the autonomy level and
+    // the risk class together: either one alone can require the gate.
+    let needs_gate = inputs.binding.autonomy.requires_gate()
+        || inputs
+            .binding
+            .gated_risk_classes
+            .iter()
+            .any(|c| c == inputs.risk_class);
+
+    Capability {
+        may_write: true,
+        needs_gate,
+        denial: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +463,306 @@ mod tests {
             Decision::Deny(DenyReason::NoOwner),
         ] {
             assert!(decision.to_verdict(uuid::Uuid::nil()).blocks_write());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The capability intersection (DESIGN.md section 5)
+    // -----------------------------------------------------------------------
+
+    fn scope_inputs<'a>(
+        binding: &'a BindingResolution,
+        scopes: &'a [&'a str],
+        tools: &'a [&'a str],
+        risk: &'a RiskClass,
+    ) -> CapabilityInputs<'a> {
+        CapabilityInputs {
+            binding,
+            granted_scopes: scopes,
+            required_scope: "serv8:ticket:ticket:write",
+            tool: "ticket.resolve",
+            allowed_tools: tools,
+            risk_class: risk,
+        }
+    }
+
+    /// Everything granted: the auto level, the scope, the tool, and a risk class
+    /// nobody gated.
+    fn everything_granted() -> Capability {
+        let binding = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Read;
+        capability(&scope_inputs(&binding, &scopes, &tools, &risk))
+    }
+
+    #[test]
+    fn everything_granted_permits_the_write_without_a_gate() {
+        // The baseline: when all four grants are in place the write happens and
+        // needs nobody.
+        let c = everything_granted();
+        assert!(c.may_write);
+        assert!(!c.needs_gate);
+        assert_eq!(c.denial, None);
+    }
+
+    #[test]
+    fn widening_the_scope_alone_grants_nothing_without_autonomy() {
+        // The scope is the identity plane's grant; the autonomy level is the
+        // process owner's. A token with every scope in the world does not promote
+        // a binding, because nobody who owns that decision has agreed.
+        let binding = binding(AutonomyLevel::Advise, vec![]);
+        let scopes = ["serv8:ticket:ticket:write", "serv8:ticket:ticket:read"];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(!c.may_write);
+        assert_eq!(
+            c.denial,
+            Some(CapabilityDenial::Binding(DenyReason::AutonomyTooLow))
+        );
+    }
+
+    #[test]
+    fn widening_the_autonomy_alone_grants_nothing_without_a_scope() {
+        // And the converse: the top of the ladder does not conjure a token scope,
+        // because the identity plane is what issues those.
+        let binding = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        let scopes: [&str; 0] = [];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(!c.may_write);
+        assert_eq!(c.denial, Some(CapabilityDenial::ScopeMissing));
+    }
+
+    #[test]
+    fn widening_the_tool_allowlist_alone_grants_nothing_without_a_binding() {
+        // And the allowlist is the maintainer's decision about what the agent is
+        // for; it cannot substitute for a binding that permits writing.
+        let binding = binding(AutonomyLevel::Shadow, vec![]);
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.resolve", "ticket.close", "ticket.reopen"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(!c.may_write);
+    }
+
+    #[test]
+    fn an_ungranted_tool_is_refused_even_with_scope_and_autonomy() {
+        // The four are independent, so the allowlist is checked on its own merits
+        // rather than being implied by the others.
+        let binding = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.read"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(!c.may_write);
+        assert_eq!(c.denial, Some(CapabilityDenial::ToolNotAllowed));
+    }
+
+    #[test]
+    fn a_suspended_binding_refuses_before_any_scope_is_considered() {
+        // A suspension is the process owner stopping the agent, and no grant
+        // anywhere else may override it.
+        let mut binding = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        binding.state = BindingState::Suspended;
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(!c.may_write);
+        assert_eq!(
+            c.denial,
+            Some(CapabilityDenial::Binding(DenyReason::Suspended))
+        );
+    }
+
+    #[test]
+    fn a_gated_risk_class_requires_the_human_that_autonomy_would_have_skipped() {
+        // Either the level or the risk class can require the gate; the two are
+        // independent and the stricter wins.
+        let binding = binding(AutonomyLevel::ExecuteAuto, vec![RiskClass::Production]);
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Production;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(c.may_write);
+        assert!(
+            c.needs_gate,
+            "a gated class needs a human even at execute_auto"
+        );
+    }
+
+    #[test]
+    fn the_gated_level_requires_the_gate_for_an_ungated_class() {
+        let binding = binding(AutonomyLevel::ExecuteGated, vec![]);
+        let scopes = ["serv8:ticket:ticket:write"];
+        let tools = ["ticket.resolve"];
+        let risk = RiskClass::Read;
+        let c = capability(&scope_inputs(&binding, &scopes, &tools, &risk));
+        assert!(c.may_write);
+        assert!(c.needs_gate);
+    }
+
+    // -----------------------------------------------------------------------
+    // The fail-closed matrix (DESIGN.md section 6)
+    // -----------------------------------------------------------------------
+
+    /// The exhaustive statement: every way an evaluation can go wrong resolves to
+    /// deny or park, and none of them resolves to allow.
+    ///
+    /// The test enumerates the failure modes rather than sampling them, because
+    /// the claim being made is universal. A single allow in this table would be a
+    /// way for an agent to write without authority, and the table is small enough
+    /// that there is no excuse for sampling it.
+    #[test]
+    fn every_failure_mode_resolves_to_deny_or_park_and_never_to_allow() {
+        let scope = "serv8:ticket:ticket:write";
+        let tool = "ticket.resolve";
+        let scopes = [scope];
+        let tools = [tool];
+
+        // Every combination of binding level and risk class, with every grant in
+        // place, so the table covers what the evaluation does at each rung.
+        for level in [
+            AutonomyLevel::Shadow,
+            AutonomyLevel::Advise,
+            AutonomyLevel::ExecuteGated,
+            AutonomyLevel::ExecuteAuto,
+        ] {
+            for risk in [
+                RiskClass::Read,
+                RiskClass::Write,
+                RiskClass::Financial,
+                RiskClass::Production,
+                RiskClass::Identity,
+                RiskClass::Security,
+            ] {
+                for gated in [vec![], vec![risk.clone()]] {
+                    let binding = binding(level, gated);
+                    let inputs = CapabilityInputs {
+                        binding: &binding,
+                        granted_scopes: &scopes,
+                        required_scope: scope,
+                        tool,
+                        allowed_tools: &tools,
+                        risk_class: &risk,
+                    };
+                    let c = capability(&inputs);
+
+                    // A refusal always names its reason: an unexplained denial is
+                    // a support ticket, not a control.
+                    if !c.may_write {
+                        assert!(c.denial.is_some(), "a refusal names its reason");
+                        continue;
+                    }
+
+                    // The load-bearing claim: a write that happens with nobody
+                    // looking is only possible at the auto level against a class
+                    // nobody gated. There is no third possibility in which an
+                    // unattended write slips through at a rung the ladder did not
+                    // reach.
+                    if !c.needs_gate {
+                        assert_eq!(
+                            level,
+                            AutonomyLevel::ExecuteAuto,
+                            "an unattended write at {level:?} for {risk:?}"
+                        );
+                        assert!(
+                            binding.gated_risk_classes.is_empty(),
+                            "an unattended write against a gated class for {risk:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_suspended_binding_refuses_whatever_else_is_granted() {
+        // The suspension is the process owner stopping the agent, and it is the
+        // one grant no other can restore.
+        for level in [
+            AutonomyLevel::Shadow,
+            AutonomyLevel::Advise,
+            AutonomyLevel::ExecuteGated,
+            AutonomyLevel::ExecuteAuto,
+        ] {
+            let mut binding = binding(level, vec![]);
+            binding.state = BindingState::Suspended;
+            let scopes = ["serv8:ticket:ticket:write"];
+            let tools = ["ticket.resolve"];
+            let risk = RiskClass::Read;
+            let c = capability(&CapabilityInputs {
+                binding: &binding,
+                granted_scopes: &scopes,
+                required_scope: "serv8:ticket:ticket:write",
+                tool: "ticket.resolve",
+                allowed_tools: &tools,
+                risk_class: &risk,
+            });
+            assert!(!c.may_write, "a suspended binding at {level:?} must refuse");
+        }
+    }
+
+    #[test]
+    fn an_absent_confidence_parks_rather_than_allowing() {
+        // The platform is expected to supply a score, and its absence means the
+        // run could not justify itself. That is a park, not an allow.
+        let b = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        let inputs = GateInputs {
+            risk_class: RiskClass::Read,
+            confidence_bp: None,
+            spend_minor: None,
+        };
+        assert_eq!(
+            evaluate(&b, &inputs),
+            Decision::Park(ParkReason::Confidence)
+        );
+    }
+
+    #[test]
+    fn a_confidence_exactly_at_the_threshold_parks_nothing() {
+        // The boundary belongs to the permitted side: a run that meets its
+        // declared bar has met it.
+        let b = binding(AutonomyLevel::ExecuteAuto, vec![]);
+        assert_eq!(
+            evaluate(
+                &b,
+                &GateInputs {
+                    risk_class: RiskClass::Read,
+                    confidence_bp: Some(8_000),
+                    spend_minor: None,
+                }
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn no_declared_deny_or_park_outcome_is_ever_an_allow() {
+        // The verdict vocabulary is closed, and every member other than `Allow`
+        // blocks the write. This is the property a domain service depends on when
+        // it refuses to apply a gated action.
+        for reason in [
+            ParkReason::Confidence,
+            ParkReason::Spend,
+            ParkReason::RiskClass,
+        ] {
+            assert!(Decision::Park(reason)
+                .to_verdict(uuid::Uuid::nil())
+                .blocks_write());
+        }
+        for reason in [
+            DenyReason::NoBinding,
+            DenyReason::NoOwner,
+            DenyReason::Suspended,
+            DenyReason::AutonomyTooLow,
+        ] {
+            assert!(Decision::Deny(reason)
+                .to_verdict(uuid::Uuid::nil())
+                .blocks_write());
         }
     }
 }
