@@ -49,3 +49,4 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots-no-pr
 
 [dev-dependencies]
 tokio-test = "0.4"
+http-body-util = "0.1"

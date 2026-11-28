@@ -88,6 +88,28 @@ pub struct OperationalStatus {
 /// so a different environment can tune it once.
 pub const WARNING_THRESHOLD_SECONDS: i64 = 300;
 
+/// Whether the reported lags count as degraded.
+///
+/// Extracted rather than inlined so the suite exercises the shipped predicate.
+/// A test that recomputes the rule is a test of the test, and it passes while
+/// the handler drifts.
+pub fn lags_are_degraded(outbox_lag: Option<i64>, journal_lag: Option<i64>) -> bool {
+    [outbox_lag, journal_lag]
+        .into_iter()
+        .flatten()
+        .any(|v| v > WARNING_THRESHOLD_SECONDS)
+}
+
+impl OperationalStatus {
+    /// Whether this report's own lags count as degraded.
+    ///
+    /// The reader-facing form of [`lags_are_degraded`], so a consumer holding a
+    /// report can ask the question without knowing the threshold.
+    pub fn reports_degraded(&self) -> bool {
+        lags_are_degraded(self.outbox_lag_seconds, self.journal_lag_seconds)
+    }
+}
+
 /// Report the operational lags.
 ///
 /// Read-only and cheap: three aggregate queries over indexed predicates. It is
@@ -154,10 +176,7 @@ pub async fn operational_status(
     // A lag past the threshold is the signal. A pending count is not: a burst of
     // a thousand events relayed in a second is healthy, and treating it as a
     // fault would make every busy moment look like an incident.
-    let degraded = [outbox_lag, journal_lag]
-        .into_iter()
-        .flatten()
-        .any(|v| v > WARNING_THRESHOLD_SECONDS);
+    let degraded = lags_are_degraded(outbox_lag, journal_lag);
 
     Ok(Json(OperationalStatus {
         service: "serv8:agent".to_string(),
@@ -180,79 +199,90 @@ pub async fn operational_status(
 mod tests {
     use super::*;
 
+    /// A report with the given lags and nothing else of interest.
+    ///
+    /// The `degraded` field is set from the predicate under test rather than
+    /// from a literal, so the fixture cannot disagree with the code: a report
+    /// whose field contradicted its own lags would be a bug the fixture hid.
+    fn report(outbox_lag: Option<i64>, journal_lag: Option<i64>) -> OperationalStatus {
+        OperationalStatus {
+            service: "test".into(),
+            outbox_lag_seconds: outbox_lag,
+            outbox_pending: 0,
+            outbox_exhausted: 0,
+            journal_lag_seconds: journal_lag,
+            journal_pending: 0,
+            consumer_lag_seconds: None,
+            dlq_depth: 0,
+            degraded: lags_are_degraded(outbox_lag, journal_lag),
+        }
+    }
+
     #[test]
     fn a_pending_burst_is_not_a_fault() {
         // A thousand queued events relayed in a second is a burst; one event
         // queued for an hour is an outage. Only the age decides.
-        assert!(!degraded(&OperationalStatus {
-            service: "test".into(),
-            outbox_lag_seconds: Some(2),
-            outbox_pending: 1_000,
-            outbox_exhausted: 0,
-            journal_lag_seconds: Some(1),
-            journal_pending: 500,
-            consumer_lag_seconds: Some(3),
-            dlq_depth: 0,
-            degraded: false,
-        }));
+        let mut r = report(Some(2), Some(1));
+        r.outbox_pending = 1_000;
+        r.journal_pending = 500;
+        assert!(!r.reports_degraded());
+        assert!(!r.degraded);
     }
 
     #[test]
     fn an_old_single_event_is_a_fault() {
         // The same count, hours later, is the relay having stopped.
-        assert!(degraded(&OperationalStatus {
-            service: "test".into(),
-            outbox_lag_seconds: Some(WARNING_THRESHOLD_SECONDS + 1),
-            outbox_pending: 1,
-            outbox_exhausted: 0,
-            journal_lag_seconds: None,
-            journal_pending: 0,
-            consumer_lag_seconds: None,
-            dlq_depth: 0,
-            degraded: false,
-        }));
+        let mut r = report(Some(WARNING_THRESHOLD_SECONDS + 1), None);
+        r.outbox_pending = 1;
+        assert!(r.reports_degraded());
+        assert!(r.degraded);
     }
 
     #[test]
     fn an_empty_queue_is_healthy_and_reports_no_lag() {
         // Nothing waiting is different from zero: zero would mean the oldest
         // event has just arrived.
-        assert!(!degraded(&OperationalStatus {
-            service: "test".into(),
-            outbox_lag_seconds: None,
-            outbox_pending: 0,
-            outbox_exhausted: 0,
-            journal_lag_seconds: None,
-            journal_pending: 0,
-            consumer_lag_seconds: None,
-            dlq_depth: 0,
-            degraded: false,
-        }));
+        let r = report(None, None);
+        assert!(!r.reports_degraded());
+        assert!(r.outbox_lag_seconds.is_none());
     }
 
     #[test]
     fn a_stalled_journal_pusher_is_visible_on_its_own() {
-        // The pusher is a separate loop, so it stalls independently of the relay.
-        // Reporting the two separately is what tells an operator which loop to
-        // restart.
-        assert!(degraded(&OperationalStatus {
-            service: "test".into(),
-            outbox_lag_seconds: None,
-            outbox_pending: 0,
-            outbox_exhausted: 0,
-            journal_lag_seconds: Some(WARNING_THRESHOLD_SECONDS + 60),
-            journal_pending: 1,
-            consumer_lag_seconds: None,
-            dlq_depth: 0,
-            degraded: false,
-        }));
+        // The pusher is a separate loop, so it stalls independently of the
+        // relay. Reporting the two separately is what tells an operator which
+        // loop to restart.
+        let mut r = report(None, Some(WARNING_THRESHOLD_SECONDS + 60));
+        r.journal_pending = 1;
+        assert!(r.reports_degraded());
+        assert!(r.outbox_lag_seconds.is_none());
     }
 
-    /// Whether a report is degraded, computed from its lags.
-    fn degraded(s: &OperationalStatus) -> bool {
-        [s.outbox_lag_seconds, s.journal_lag_seconds]
-            .into_iter()
-            .flatten()
-            .any(|v| v > WARNING_THRESHOLD_SECONDS)
+    #[test]
+    fn the_threshold_boundary_belongs_to_the_healthy_side() {
+        // A lag exactly at the threshold has not passed it. This is the one
+        // boundary a reader will argue about, so it is stated once.
+        assert!(!lags_are_degraded(Some(WARNING_THRESHOLD_SECONDS), None));
+        assert!(lags_are_degraded(Some(WARNING_THRESHOLD_SECONDS + 1), None));
+    }
+
+    #[test]
+    fn the_journal_alone_can_degrade_the_report() {
+        // Either lag is sufficient; neither rescues the other.
+        assert!(lags_are_degraded(None, Some(WARNING_THRESHOLD_SECONDS + 1)));
+        assert!(!lags_are_degraded(
+            None,
+            Some(WARNING_THRESHOLD_SECONDS - 1)
+        ));
+    }
+
+    #[test]
+    fn a_consumer_lag_does_not_degrade_the_report() {
+        // Consumer lag is reported because it is informative, but the service
+        // cannot distinguish "no signals yet" from "the consumer is stuck" on
+        // it alone. Degrading on it would flag every quiet environment.
+        let mut r = report(None, None);
+        r.consumer_lag_seconds = Some(WARNING_THRESHOLD_SECONDS * 100);
+        assert!(!r.reports_degraded());
     }
 }

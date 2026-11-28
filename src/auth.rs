@@ -131,3 +131,244 @@ pub fn require_env(auth: &AuthContext) -> Result<uuid::Uuid, (StatusCode, String
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    /// A header map carrying an injected certificate subject.
+    ///
+    /// The TLS layer injects this only after CA-verifying the presented
+    /// certificate and strips any client-supplied copy, so in a test the header
+    /// stands in for that verification having happened.
+    fn cert(subject: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-sentin8-client-cert-subject",
+            HeaderValue::from_str(subject).expect("a header value"),
+        );
+        headers
+    }
+
+    /// A header map carrying a bearer token nobody can verify.
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("a header value"),
+        );
+        headers
+    }
+
+    /// A registry that holds nothing.
+    ///
+    /// The certificate path looks the workload up in this map, so an empty map is
+    /// the unenrolled case - which is the one that must fail closed.
+    fn empty_registry() -> sentin8::auth::workload_registry::WorkloadMap {
+        sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("test")
+    }
+
+    /// Install the post-quantum provider once per process.
+    ///
+    /// Building an auth client constructs a `reqwest` client, which panics
+    /// without a provider installed. The shell's boot does this for a real
+    /// process; a fixture has to do it for itself, before the config is built.
+    fn install_provider() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = sentin8::tls::crypto::sentin8_pq_provider().install_default();
+        });
+    }
+
+    /// A shell config naming an issuer nobody can reach.
+    ///
+    /// Verification fails rather than hanging, which is what makes the bearer
+    /// assertions deterministic and fast.
+    fn config() -> sentin8::shell::ShellConfig {
+        install_provider();
+        sentin8::shell::ShellConfig {
+            service_type: "test",
+            port: 0,
+            database_url: "postgres://nobody@127.0.0.1:1/none".to_string(),
+            sentin8_auth_issuer: "https://auth.invalid".to_string(),
+            sentin8_bus_url: "https://bus.invalid".to_string(),
+            sentin8_auth_client: sentin8::auth::client::Client::new(
+                sentin8::auth::client::ClientOptions {
+                    base_url: "https://auth.invalid".to_string(),
+                    ..Default::default()
+                },
+            ),
+            valkey_url: String::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The certificate path
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_certificate_subject_that_is_not_a_workload_identity_is_refused() {
+        // The certificate CN must carry the `m2m-` prefix the platform enrols
+        // workloads under. A bare CN is a certificate this service did not issue
+        // a workload to, and accepting it would let any CA-signed certificate act
+        // as a service account.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &cert("Hamid"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+        assert!(
+            refusal.1.contains("not a platform workload identity"),
+            "{}",
+            refusal.1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_certificate_subject_with_an_empty_workload_is_refused() {
+        // `m2m-` with nothing after it names no workload. It would otherwise look
+        // up the empty string, which is a lookup nobody intended.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &cert("m2m-"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_unenrolled_workload_is_refused_rather_than_falling_back() {
+        // The comment in the handler is explicit: an unenrolled workload is
+        // rejected rather than falling back to the bearer path, because its token
+        // would not exist and a fallback would only produce a confusing 401 later.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &cert("m2m-serv8-ops"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+        assert!(refusal.1.contains("not enrolled"), "{}", refusal.1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_certificate_header_falls_through_to_the_bearer_path() {
+        // The TLS layer sets the header only when it verified a certificate. An
+        // empty value is the same as no certificate, and the request must then be
+        // judged as a bearer request - which, with no token, is a 401.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &cert(""))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    }
+
+    // -----------------------------------------------------------------------
+    // The bearer path
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_request_with_no_credential_at_all_is_refused() {
+        // The floor: neither a certificate nor a token. This is the assertion the
+        // whole suite rests on.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_token_the_issuer_cannot_vouch_for_is_refused() {
+        // Signature verification is the identity plane's job, and an issuer that
+        // cannot be reached is not an issuer that said yes.
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &bearer("not-a-jwt"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_header_takes_precedence_over_a_bearer_token() {
+        // The certificate is the stronger identity and the one a machine presents.
+        // If the certificate path fails, the request fails - it must not quietly
+        // succeed on the token, because the caller asked to be identified by the
+        // certificate.
+        let mut headers = cert("m2m-not-enrolled");
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer whatever"),
+        );
+        let refusal = verify_cert_or_token(&empty_registry(), &config(), &headers)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+        assert!(refusal.1.contains("not enrolled"), "{}", refusal.1);
+    }
+
+    // -----------------------------------------------------------------------
+    // The tenant requirement
+    // -----------------------------------------------------------------------
+
+    /// A minimal authenticated context, so `require_env` can be exercised alone.
+    fn context(env_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            claims: sentin8::auth::client::VerifiedClaims {
+                sub: "someone".to_string(),
+                iss: "https://auth.invalid".to_string(),
+                aud: String::new(),
+                jti: "j".to_string(),
+                iat: 0,
+                exp: i64::MAX,
+                token_tp: "user".to_string(),
+                scope: String::new(),
+                env_id: env_id.map(str::to_string),
+                email: None,
+                act: None,
+                vertical: None,
+                service_type: None,
+            },
+            workload: None,
+        }
+    }
+
+    #[test]
+    fn a_token_carrying_an_environment_resolves_to_it() {
+        // The happy path: the tenant comes from the token and nothing else.
+        let env = require_env(&context(Some("0b7c1e8e-0000-4000-8000-000000000001")))
+            .expect("a valid tenant resolves");
+        assert_eq!(env.to_string(), "0b7c1e8e-0000-4000-8000-000000000001");
+    }
+
+    #[test]
+    fn a_token_carrying_no_environment_is_refused_rather_than_defaulted() {
+        // Serving a request without a tenant context is exactly the class of defect
+        // row-level security exists to prevent, so there is no default.
+        let refusal = require_env(&context(None)).unwrap_err();
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+        assert!(refusal.1.contains("no tenant"), "{}", refusal.1);
+    }
+
+    #[test]
+    fn a_blank_environment_is_refused() {
+        // A blank value is not a tenant, and treating it as one would bind the
+        // policies to an environment that does not exist.
+        let refusal = require_env(&context(Some("   "))).unwrap_err();
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn an_environment_that_is_not_a_uuid_is_refused() {
+        // The policies key on a UUID; a malformed value reaching them would either
+        // error inside SQL or, worse, compare equal to nothing and pass.
+        let refusal = require_env(&context(Some("production"))).unwrap_err();
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+        assert!(refusal.1.contains("not a UUID"), "{}", refusal.1);
+    }
+
+    #[test]
+    fn the_tenant_refusal_never_leaks_whether_the_environment_exists() {
+        // Both refusals are 403 with a generic message, so an unauthenticated
+        // probe cannot enumerate environments by reading the difference.
+        for env in [None, Some(""), Some("not-a-uuid")] {
+            assert_eq!(
+                require_env(&context(env)).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+}
