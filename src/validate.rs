@@ -106,7 +106,7 @@ pub async fn validate_binding(
     let a =
         crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
             .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -115,7 +115,11 @@ pub async fn validate_binding(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+            // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -155,6 +159,7 @@ pub async fn validate_binding(
         None
     };
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(BindingProjection {
         acceptable: problems.is_empty(),
         problems,
