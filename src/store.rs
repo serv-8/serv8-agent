@@ -405,7 +405,18 @@ pub async fn insert_gate_decision(
              (env_id, binding_id, agent_name, action, risk_class, confidence_bp,
               spend_amount, result, reason, record_ref, due_at, idempotency_key,
               correlation_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           -- `spend_amount` is NUMERIC(18,4) but the caller carries the amount
+           -- as a decimal STRING. Binding the string straight in made
+           -- PostgreSQL reject the INSERT ("column spend_amount is of type
+           -- numeric but expression is of type text"), which reached the caller
+           -- as a bare 500 and made the governance plane look unreachable - the
+           -- ticket service then answered 503 to every gated resolve. The
+           -- explicit cast makes the wire representation the caller's and the
+           -- storage type the schema's. An unparseable value is a loud error,
+           -- never a silent NULL: a recorded spend that quietly disappeared
+           -- would make the ledger lie.
+           VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11,
+                   $12, $13)
            ON CONFLICT (env_id, idempotency_key) DO UPDATE
              SET agent_name = agent.gate_decisions.agent_name
            RETURNING id"#,
