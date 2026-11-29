@@ -600,6 +600,11 @@ pub async fn create_binding(
 
     state.binding_cache.invalidate(env_id, &req.agent_name);
 
+    // Commit before returning: the write above is the whole point of the
+    // request, and an uncommitted transaction is rolled back when the
+    // connection returns to the pool.
+    conn.commit().await.map_err(err_db)?;
+
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "id": id, "autonomy": "shadow" })),
