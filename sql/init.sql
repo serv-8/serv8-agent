@@ -223,9 +223,15 @@ CREATE POLICY gate_decisions_dml ON agent.gate_decisions
 -- ---------------------------------------------------------------------------
 -- Seeds: the fourteen FitSM process codes and the risk-class vocabulary.
 -- Idempotent upserts, so re-running the migration converges (design
--- section 3, S8-V-08). The seeds are platform-level vocabulary: they are
--- written for the system environment and copied to a tenant environment on
--- provisioning by the enrollment path.
+-- section 3, S8-V-08). The seeds are PLATFORM VOCABULARY: every environment
+-- speaks the same fourteen process codes and the same risk classes, because
+-- they are the vertical's own model, not tenant data. They are therefore
+-- written for the system environment AND fanned out to every environment that
+-- already exists, and the same fan-out runs again whenever a new environment is
+-- provisioned (the `agent_seed_platform_vocabulary` helper below).
+--
+-- Without the fan-out only the SYSTEM env held them, so a tenant's governance
+-- screen listed zero processes and every read looked like an empty register.
 -- ---------------------------------------------------------------------------
 INSERT INTO agent.risk_classes (env_id, code, severity, requires_approval, description)
 VALUES
@@ -351,3 +357,53 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON agent.outbox
 -- not an audit trail, and the pusher is what marks a row delivered.
 GRANT SELECT, INSERT, UPDATE (pushed, pushed_at) ON agent.audit_journal
     TO serv8_agent_service;
+
+
+-- ---------------------------------------------------------------------------
+-- Platform vocabulary fan-out (agent.processes, agent.risk_classes)
+--
+-- Both tables are the vertical's MODEL (fourteen FitSM processes, six risk
+-- classes). A tenant environment must see them verbatim, so the seed is applied
+-- to every environment in the platform, not only the system one. Idempotent by
+-- the tables' own unique keys, so it is safe to re-run on every provisioning.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agent.seed_platform_vocabulary(p_env_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+    INSERT INTO agent.processes (env_id, code, name, description)
+    SELECT p_env_id, code, name, description
+      FROM agent.processes
+     WHERE env_id = '00000000-0000-0000-0000-000000000002'
+    ON CONFLICT (env_id, code) DO UPDATE
+        SET name = EXCLUDED.name,
+            description = EXCLUDED.description;
+
+    INSERT INTO agent.risk_classes (env_id, code, severity, requires_approval, description)
+    SELECT p_env_id, code, severity, requires_approval, description
+      FROM agent.risk_classes
+     WHERE env_id = '00000000-0000-0000-0000-000000000002'
+    ON CONFLICT (env_id, code) DO UPDATE
+        SET severity = EXCLUDED.severity,
+            requires_approval = EXCLUDED.requires_approval,
+            description = EXCLUDED.description;
+END $$;
+
+-- Back-fill every environment that already exists. `sys.environments` lives on
+-- the platform, and this migration runs inside the vertical database where the
+-- only environment rows are the ones this service can see; the enrollment path
+-- calls the helper again for a tenant it provisions.
+DO $$
+DECLARE
+    e uuid;
+BEGIN
+    FOR e IN
+        SELECT DISTINCT env_id FROM agent.processes
+        UNION
+        SELECT DISTINCT env_id FROM agent.risk_classes
+    LOOP
+        PERFORM agent.seed_platform_vocabulary(e);
+    END LOOP;
+END $$;
