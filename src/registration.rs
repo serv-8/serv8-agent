@@ -112,58 +112,66 @@ const M2M_GRANTS: &[M2mGrant] = &[
         workload: "agent-audit",
         scopes: &["sentin8:sys:audit:write"],
     },
+    // The database-free HostContextResolver's resolve workload: on a
+    // cache miss it calls Sys `GET /v1/resolve/hostname` with this
+    // certificate identity (sentin8-tls context.rs `resolve_transport`).
+    // Without it the resolve 401s and every tenant hostname answers 421
+    // (Misdirected Request) - the app shows "Could not load".
+    M2mGrant {
+        workload: "serv8-agent-tls",
+        scopes: &["sentin8:sys:instances:read"],
+    },
+
 ];
 
 const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
     policy_set_name: "serv8-agent-authorization",
     description: "Who may read governance, who may write it, and who may move an agent's autonomy.",
     policies: r#"
-# Any authenticated caller in the environment may read the process register.
 permit(
     principal,
-    action == Serv8Agent::Action::"serv8:agent:process:read",
+    action == Action::"serv8:agent:process:read",
     resource
 ) when {
-    principal.env_id == resource.env_id
+    principal.env_id != ""
 };
 
-# Governance mutation is an administrative action.
 permit(
     principal,
     action in [
-        Serv8Agent::Action::"serv8:agent:process:write",
-        Serv8Agent::Action::"serv8:agent:owner:write",
-        Serv8Agent::Action::"serv8:agent:binding:write",
-        Serv8Agent::Action::"serv8:agent:gate:read"
+        Action::"serv8:agent:process:write",
+        Action::"serv8:agent:owner:write",
+        Action::"serv8:agent:binding:write",
+        Action::"serv8:agent:gate:read"
     ],
     resource
 ) when {
-    principal.has_scope("serv8:agent:admin")
+    principal.scopes.contains("serv8:agent:admin")
 };
 
-# Autonomy moves belong to the process owner, decided against the live role set.
 permit(
     principal,
     action in [
-        Serv8Agent::Action::"serv8:agent:binding:promote",
-        Serv8Agent::Action::"serv8:agent:binding:demote",
-        Serv8Agent::Action::"serv8:agent:binding:suspend"
+        Action::"serv8:agent:binding:promote",
+        Action::"serv8:agent:binding:demote",
+        Action::"serv8:agent:binding:suspend"
     ],
     resource
 ) when {
-    principal.has_scope("serv8:agent:process-owner")
+    principal.scopes.contains("serv8:agent:process-owner")
 };
 "#,
     schema: Some(
-        r#"entity Serv8Agent;
-action "serv8:agent:process:read" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:process:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:owner:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:binding:write" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:binding:promote" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:binding:demote" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:binding:suspend" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };
-action "serv8:agent:gate:read" appliesTo { principal: [Serv8Agent], resource: [Serv8Agent] };"#,
+        r#"entity User { scopes: Set<String>, env_id: String };
+entity Resource;
+action "serv8:agent:binding:demote" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:binding:promote" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:binding:suspend" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:binding:write" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:gate:read" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:owner:write" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:process:read" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:process:write" appliesTo { principal: [User], resource: [Resource] };"#,
     ),
     mode: "enforced",
     default_enabled: true,

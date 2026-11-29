@@ -73,7 +73,16 @@ pub(crate) fn err_db<E>(_e: E) -> (StatusCode, String) {
 #[utoipa::path(get, path = "/v1/health", tag = "health",
     responses((status = 200, description = "Service is alive")))]
 pub async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "service": "serv8:agent" }))
+    // Report the build identity so captain's VERSION column is
+    // populated and an operator can verify WHICH binary runs
+    // (sentin8-build-info README §2). `id()` is version+git-hash;
+    // `build_hash()` is the raw hash captain collapses against.
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "serv8:agent",
+        "version": sentin8::build_info::id(),
+        "build": sentin8::build_info::build_hash(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
