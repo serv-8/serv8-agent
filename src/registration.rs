@@ -130,35 +130,85 @@ const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
     policies: r#"
 permit(
     principal,
-    action == Action::"serv8:agent:process:read",
+    action in [
+        Action::"serv8:agent:process:read",
+        Action::"serv8:agent:owner:read",
+        Action::"serv8:agent:binding:read",
+        Action::"serv8:agent:gate:read"
+    ],
     resource
 ) when {
     principal.env_id != ""
 };
 
+// Writes: each action accepts its OWN scope (what an app requests at sign-in)
+// plus the vertical admin scope. Gating on `serv8:agent:admin` alone refused
+// every real app write: the Admin app asks for `serv8:agent:process:write` and
+// never for the vertical admin scope (the bank8 house pattern).
 permit(
     principal,
-    action in [
-        Action::"serv8:agent:process:write",
-        Action::"serv8:agent:owner:write",
-        Action::"serv8:agent:binding:write",
-        Action::"serv8:agent:gate:read"
-    ],
+    action == Action::"serv8:agent:process:write",
     resource
 ) when {
-    principal.scopes.contains("serv8:agent:admin")
+    principal.scopes.contains("serv8:agent:process:write")
+    || principal.scopes.contains("serv8:agent:admin")
 };
 
 permit(
     principal,
-    action in [
-        Action::"serv8:agent:binding:promote",
-        Action::"serv8:agent:binding:demote",
-        Action::"serv8:agent:binding:suspend"
-    ],
+    action == Action::"serv8:agent:owner:write",
     resource
 ) when {
-    principal.scopes.contains("serv8:agent:process-owner")
+    principal.scopes.contains("serv8:agent:owner:write")
+    || principal.scopes.contains("serv8:agent:admin")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:binding:write",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:binding:write")
+    || principal.scopes.contains("serv8:agent:admin")
+};
+
+// The ladder: only the accountable owner moves an agent's autonomy, so the
+// owner scopes are the sole grant here - the admin scope deliberately does not
+// permit a promote, demote or suspend.
+permit(
+    principal,
+    action == Action::"serv8:agent:binding:promote",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:binding:promote")
+    || principal.scopes.contains("serv8:agent:process-owner")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:binding:demote",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:binding:demote")
+    || principal.scopes.contains("serv8:agent:process-owner")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:binding:suspend",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:binding:suspend")
+    || principal.scopes.contains("serv8:agent:process-owner")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:gate:decide",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:gate:decide")
+    || principal.scopes.contains("serv8:agent:process-owner")
 };
 "#,
     schema: Some(
@@ -166,9 +216,14 @@ permit(
 entity Resource;
 action "serv8:agent:binding:demote" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:binding:promote" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:binding:read" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:binding:suspend" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:binding:write" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:gate:decide" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:gate:read" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:internal:gate" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:internal:resolve" appliesTo { principal: [User], resource: [Resource] };
+action "serv8:agent:owner:read" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:owner:write" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:process:read" appliesTo { principal: [User], resource: [Resource] };
 action "serv8:agent:process:write" appliesTo { principal: [User], resource: [Resource] };"#,

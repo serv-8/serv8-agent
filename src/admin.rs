@@ -26,8 +26,8 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use sentin8::rfw::{
-    AdminPage, AdminUiAction, AdminUiActionType, AdminUiPage, AdminUiResponse, RemoteWidget,
+use sentin8::sdui::{
+    AdminPage, AdminUiAction, AdminUiActionType, AdminUiPage, AdminUiResponse, SduiWidget,
     WidgetCard, WidgetContainer, WidgetText, WidgetTextType,
 };
 
@@ -120,7 +120,7 @@ fn page_for(route: &str, label: &str) -> AdminUiPage {
     };
 
     AdminPage::new(label)
-        .widget(RemoteWidget::Container(WidgetContainer {
+        .widget(SduiWidget::Container(WidgetContainer {
             direction: Default::default(),
             spacing: 16.0,
             padding: 0.0,
@@ -137,18 +137,18 @@ fn page_for(route: &str, label: &str) -> AdminUiPage {
 }
 
 /// An empty state, as the one widget every page starts with.
-fn empty_state(title: &str, explanation: &str, data_endpoint: &str) -> RemoteWidget {
-    RemoteWidget::Card(WidgetCard {
+fn empty_state(title: &str, explanation: &str, data_endpoint: &str) -> SduiWidget {
+    SduiWidget::Card(WidgetCard {
         title: Some(title.to_string()),
         subtitle: None,
         children: vec![
-            RemoteWidget::Text(WidgetText {
+            SduiWidget::Text(WidgetText {
                 text: explanation.to_string(),
                 text_type: WidgetTextType::Body,
                 align: Default::default(),
                 max_lines: None,
             }),
-            RemoteWidget::Text(WidgetText {
+            SduiWidget::Text(WidgetText {
                 text: format!("This page reads {data_endpoint}."),
                 text_type: WidgetTextType::Caption,
                 align: Default::default(),

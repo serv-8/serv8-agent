@@ -50,7 +50,7 @@ graph TD
     AGT -.->|"JWKS verify"| AUTH
     AGT -->|"outbox -> produce"| BUS
     AGT -->|"POST /v1/audit"| SYS
-    DASH -->|"RFW owner + binding pages"| AGT
+    DASH -->|"SDUI owner + binding pages"| AGT
 ```
 
 ### Container view

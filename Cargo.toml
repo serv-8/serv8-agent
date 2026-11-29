@@ -24,7 +24,7 @@ path = "src/lib.rs"
 # THE SDK pin: the only platform dependency, carrying the shared library
 # workspace (config, shell, shield, bus, audit, registration) behind the
 # `sentin8` facade.
-sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.0" }
+sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.5" }
 # The vertical namespace facade: the governance vocabulary every other serv8
 # service speaks.
 serv8 = { git = "https://github.com/serv-8/serv8-sdk", tag = "serv8-sdk-v1.1.0" }
