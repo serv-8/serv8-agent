@@ -132,6 +132,36 @@ pub fn require_env(auth: &AuthContext) -> Result<uuid::Uuid, (StatusCode, String
     })
 }
 
+/// The tenant the caller operates in, preferring the TLS-injected environment.
+///
+/// The token's `env_id` names the environment the SESSION was minted in - a
+/// staff sign-in carries the staff env - while the request itself is addressed
+/// to a tenant host. The TLS context middleware resolves that host to its
+/// environment and injects `x-sentin8-env-id` only after CA-verification, so it
+/// is the authoritative tenant for the request (the bank8-ledger precedent).
+///
+/// Falling back to the token env keeps machine callers (no host context) and
+/// the CLI working, and a request that resolves neither is still refused.
+///
+/// # Errors
+///
+/// Returns 403 when neither source yields a UUID environment.
+pub fn require_request_env(
+    headers: &HeaderMap,
+    auth: &AuthContext,
+) -> Result<uuid::Uuid, (StatusCode, String)> {
+    if let Some(env) = headers
+        .get("x-sentin8-env-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+    {
+        return Ok(env);
+    }
+    require_env(auth)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

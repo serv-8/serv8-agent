@@ -121,7 +121,7 @@ pub async fn list_processes(
     let a =
         crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
             .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -130,7 +130,11 @@ pub async fn list_processes(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -138,6 +142,7 @@ pub async fn list_processes(
         .await
         .map_err(err_db)?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         rows.into_iter()
             .map(|p| ProcessView {
@@ -191,7 +196,7 @@ pub async fn set_owner(
         sentin8::shield::EvalTarget::new("serv8:agent:owner:write"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
     // The owner is resolved against the identity plane before any write, so a
     // refusal leaves the previous owner in place rather than half-replacing it.
@@ -202,7 +207,11 @@ pub async fn set_owner(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -230,6 +239,7 @@ pub async fn set_owner(
     .await
     .map_err(err_db)?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -275,7 +285,7 @@ pub async fn create_process(
         sentin8::shield::EvalTarget::new("serv8:agent:process:write"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
     if req.code.trim().is_empty() || req.name.trim().is_empty() {
         return Err((
@@ -284,7 +294,11 @@ pub async fn create_process(
         ));
     }
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -326,6 +340,7 @@ pub async fn create_process(
         other => err_db(other),
     })?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -344,7 +359,7 @@ pub async fn list_owners(
     let a =
         crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
             .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -353,7 +368,11 @@ pub async fn list_owners(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -363,6 +382,7 @@ pub async fn list_owners(
 
     let total = rows.len();
     let owned = rows.iter().filter(|p| p.owner_sub.is_some()).count();
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "processes": rows.into_iter().map(|p| serde_json::json!({
             "id": p.id,
@@ -434,7 +454,7 @@ pub async fn list_bindings(
     let a =
         crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
             .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -443,7 +463,11 @@ pub async fn list_bindings(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -473,6 +497,7 @@ pub async fn list_bindings(
     .await
     .map_err(err_db)?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         rows.into_iter()
             .map(
@@ -518,9 +543,13 @@ pub async fn create_binding(
         sentin8::shield::EvalTarget::new("serv8:agent:binding:write"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -639,9 +668,13 @@ pub async fn suspend_binding(
         sentin8::shield::EvalTarget::new("serv8:agent:binding:suspend"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -676,6 +709,7 @@ pub async fn suspend_binding(
 
     state.binding_cache.invalidate(env_id, &agent_name);
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "state": "suspended" })))
 }
 
@@ -701,9 +735,13 @@ async fn transition(
         sentin8::shield::EvalTarget::new(scope),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -812,6 +850,7 @@ async fn transition(
 
     state.binding_cache.invalidate(env_id, &agent_name);
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "agent_name": agent_name,
         "autonomy": target_raw,
@@ -895,7 +934,7 @@ pub async fn resolve_binding(
         sentin8::shield::EvalTarget::new("serv8:agent:internal:resolve"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
     if let Some(hit) =
         state
@@ -905,7 +944,11 @@ pub async fn resolve_binding(
         return Ok(Json(hit));
     }
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -941,6 +984,7 @@ pub async fn resolve_binding(
         state.config.binding_cache_ttl_secs,
     );
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(resolution))
 }
 
@@ -1030,9 +1074,13 @@ pub async fn evaluate_gate(
         sentin8::shield::EvalTarget::new("serv8:agent:internal:gate"),
     )
     .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1068,6 +1116,9 @@ pub async fn evaluate_gate(
         )
         .await
         .map_err(err_db)?;
+        // The decision row is the record of why the gate refused; without the
+        // commit the connection returns to the pool and the row is discarded.
+        conn.commit().await.map_err(err_db)?;
         return Ok(Json(GateVerdictBody {
             result: "deny".to_string(),
             reason: Some("no_binding".to_string()),
@@ -1099,6 +1150,9 @@ pub async fn evaluate_gate(
         )
         .await
         .map_err(err_db)?;
+        // The decision row is the record of why the gate refused; without the
+        // commit the connection returns to the pool and the row is discarded.
+        conn.commit().await.map_err(err_db)?;
         return Ok(Json(GateVerdictBody {
             result: "deny".to_string(),
             reason: Some("no_owner".to_string()),
@@ -1175,6 +1229,7 @@ pub async fn evaluate_gate(
         Decision::Park(p) => (Some(id), Some(park_reason_str(*p).to_string())),
         _ => (None, None),
     };
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(GateVerdictBody {
         result: result.to_string(),
         reason: park_reason.or_else(|| reason.map(str::to_string)),
@@ -1241,7 +1296,7 @@ pub async fn list_gate_decisions(
     let a =
         crate::auth::verify_cert_or_token(&state.workload_registry, &state.shell_config, &headers)
             .await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1250,7 +1305,11 @@ pub async fn list_gate_decisions(
     )
     .await?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1264,6 +1323,7 @@ pub async fn list_gate_decisions(
     .await
     .map_err(err_db)?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         rows.into_iter()
             .map(|r| {
@@ -1325,9 +1385,13 @@ pub async fn claim_gate(
     Json(req): Json<ClaimRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1360,6 +1424,7 @@ pub async fn claim_gate(
         ));
     }
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "claimed_by": a.claims.sub,
         "claim_timeout_minutes": claim_timeout,
@@ -1395,7 +1460,7 @@ pub async fn delegate_gate(
     Json(req): Json<DelegateRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
     if req.delegated_to.trim_start().starts_with("m2m-") || req.delegated_to.trim().is_empty() {
         return Err((
@@ -1409,7 +1474,11 @@ pub async fn delegate_gate(
         .unwrap_or(state.config.delegation_max_minutes)
         .clamp(1, state.config.delegation_max_minutes);
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1440,6 +1509,7 @@ pub async fn delegate_gate(
         ));
     }
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "delegated_to": req.delegated_to,
         "expires_in_minutes": minutes,
@@ -1474,7 +1544,7 @@ pub async fn suspend_gate(
     Json(req): Json<SuspendGateRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
     if req.reason.trim().is_empty() {
         return Err((
@@ -1483,7 +1553,11 @@ pub async fn suspend_gate(
         ));
     }
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1508,6 +1582,7 @@ pub async fn suspend_gate(
         ));
     }
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "suspended": true })))
 }
 
@@ -1541,9 +1616,13 @@ pub async fn decide_gate(
     Json(req): Json<DecideRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = gate_auth(&state, &headers, "serv8:agent:gate:decide").await?;
-    let env_id = crate::auth::require_env(&a)?;
+    let env_id = crate::auth::require_request_env(&headers, &a)?;
 
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+        // A transaction is REQUIRED: `set_tenant_context` sets the RLS context with
+    // `set_config(..., true)` - transaction-local - so on an autocommit pooled
+    // connection the context evaporates before the first statement and every
+    // write violates row-level security.
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
     store::set_tenant_context(&mut conn, env_id, &a)
         .await
         .map_err(err_db)?;
@@ -1598,6 +1677,7 @@ pub async fn decide_gate(
     .await
     .map_err(err_db)?;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "decided_by": a.claims.sub,
         "result": if req.approved { "allow" } else { "deny" },

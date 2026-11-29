@@ -130,21 +130,14 @@ const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
     policies: r#"
 permit(
     principal,
-    action in [
-        Action::"serv8:agent:process:read",
-        Action::"serv8:agent:owner:read",
-        Action::"serv8:agent:binding:read",
-        Action::"serv8:agent:gate:read"
-    ],
+    action == Action::"serv8:agent:process:read",
     resource
 ) when {
     principal.env_id != ""
+    && (principal.scopes.contains("serv8:agent:process:read")
+        || principal.scopes.contains("serv8:agent:admin"))
 };
 
-// Writes: each action accepts its OWN scope (what an app requests at sign-in)
-// plus the vertical admin scope. Gating on `serv8:agent:admin` alone refused
-// every real app write: the Admin app asks for `serv8:agent:process:write` and
-// never for the vertical admin scope (the bank8 house pattern).
 permit(
     principal,
     action == Action::"serv8:agent:process:write",
@@ -152,6 +145,16 @@ permit(
 ) when {
     principal.scopes.contains("serv8:agent:process:write")
     || principal.scopes.contains("serv8:agent:admin")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:owner:read",
+    resource
+) when {
+    principal.env_id != ""
+    && (principal.scopes.contains("serv8:agent:owner:read")
+        || principal.scopes.contains("serv8:agent:admin"))
 };
 
 permit(
@@ -165,6 +168,16 @@ permit(
 
 permit(
     principal,
+    action == Action::"serv8:agent:binding:read",
+    resource
+) when {
+    principal.env_id != ""
+    && (principal.scopes.contains("serv8:agent:binding:read")
+        || principal.scopes.contains("serv8:agent:admin"))
+};
+
+permit(
+    principal,
     action == Action::"serv8:agent:binding:write",
     resource
 ) when {
@@ -172,9 +185,6 @@ permit(
     || principal.scopes.contains("serv8:agent:admin")
 };
 
-// The ladder: only the accountable owner moves an agent's autonomy, so the
-// owner scopes are the sole grant here - the admin scope deliberately does not
-// permit a promote, demote or suspend.
 permit(
     principal,
     action == Action::"serv8:agent:binding:promote",
@@ -204,11 +214,39 @@ permit(
 
 permit(
     principal,
+    action == Action::"serv8:agent:gate:read",
+    resource
+) when {
+    principal.env_id != ""
+    && (principal.scopes.contains("serv8:agent:gate:read")
+        || principal.scopes.contains("serv8:agent:admin"))
+};
+
+permit(
+    principal,
     action == Action::"serv8:agent:gate:decide",
     resource
 ) when {
     principal.scopes.contains("serv8:agent:gate:decide")
     || principal.scopes.contains("serv8:agent:process-owner")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:internal:resolve",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:internal:resolve")
+    || principal.scopes.contains("serv8:agent:service")
+};
+
+permit(
+    principal,
+    action == Action::"serv8:agent:internal:gate",
+    resource
+) when {
+    principal.scopes.contains("serv8:agent:internal:gate")
+    || principal.scopes.contains("serv8:agent:service")
 };
 "#,
     schema: Some(
