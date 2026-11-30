@@ -279,15 +279,30 @@ fn event_triggers() -> &'static [EventTriggerDecl] {
     use std::sync::OnceLock;
     static TRIGGERS: OnceLock<&'static [EventTriggerDecl]> = OnceLock::new();
     TRIGGERS.get_or_init(|| {
-        let decls = vec![EventTriggerDecl {
+        let decls = vec![
+            // A new environment is created with NO governance vocabulary: the
+            // migration's back-fill loop iterates environments that already
+            // have rows, so it can never reach a brand-new one. This consumer
+            // seeds the FitSM processes and risk classes from the event the
+            // env-create transaction itself published - which is why the loop
+            // (event_consumer.rs) reads the tenant id from the PAYLOAD: the
+            // envelope is stamped with the SYSTEM env.
+            EventTriggerDecl {
+                event_type: "sentin8:sys:env:created",
+                target: serde_json::json!({ "kind": "direct" }),
+                consumer_group: crate::event_consumer::ENV_INIT_CONSUMER_GROUP,
+                retry: serde_json::json!({ "max_retries": 5, "backoff": "exponential" }),
+            },
             // An environment gaining a service means governance may need new
             // processes and bindings. This service consumes its own stream
             // rather than routing the event through a function.
-            event_type: "sentin8:sys:service:updated",
-            target: serde_json::json!({ "kind": "direct" }),
-            consumer_group: "serv8-agent-env-init",
-            retry: serde_json::json!({ "max_retries": 5, "backoff": "exponential" }),
-        }];
+            EventTriggerDecl {
+                event_type: "sentin8:sys:service:updated",
+                target: serde_json::json!({ "kind": "direct" }),
+                consumer_group: crate::event_consumer::ENV_INIT_CONSUMER_GROUP,
+                retry: serde_json::json!({ "max_retries": 5, "backoff": "exponential" }),
+            },
+        ];
         Box::leak(decls.into_boxed_slice())
     })
 }

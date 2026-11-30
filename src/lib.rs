@@ -25,6 +25,9 @@ pub mod auth;
 pub mod config;
 /// Pure domain logic: the autonomy ladder and the gate decision order.
 pub mod domain;
+/// Bus consumer: seeds a new environment's governance vocabulary from
+/// `sentin8:sys:env:created`.
+pub mod event_consumer;
 /// HTTP handlers.
 pub mod handlers;
 /// OpenAPI spec assembly.

@@ -124,6 +124,19 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
             }
         };
 
+    // Event-driven env-init: subscribe to `sentin8:sys:env:created` and seed
+    // the new environment's governance vocabulary (FitSM processes + risk
+    // classes). Spawned AFTER the state is assembled so a Bus outage at boot
+    // degrades to delayed seeding (the consumer group retains the event)
+    // rather than a failed startup - the migration's back-fill loop cannot
+    // reach an environment that has no rows yet, which left every newly
+    // created environment unseeded.
+    crate::event_consumer::spawn(
+        core.pool.clone(),
+        core.config.sentin8_bus_url.clone(),
+        core.config.sentin8_auth_issuer.clone(),
+    );
+
     Ok(AppState {
         config: Arc::new(config),
         pool: core.pool.clone(),
