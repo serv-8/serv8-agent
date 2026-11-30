@@ -27,7 +27,7 @@ path = "src/lib.rs"
 sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.5" }
 # The vertical namespace facade: the governance vocabulary every other serv8
 # service speaks.
-serv8 = { git = "https://github.com/serv-8/serv8-sdk", tag = "serv8-sdk-v1.1.1" }
+serv8 = { git = "https://github.com/serv-8/serv8-sdk", tag = "serv8-sdk-v1.3.0" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }

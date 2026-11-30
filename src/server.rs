@@ -168,6 +168,7 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
             get(crate::status::operational_status),
         )
         .route("/v1/admin/ui/{page}", get(crate::admin::render_page))
+        .route("/v1/admin/{resource}", get(crate::admin::render_rows))
         .route(
             "/v1/processes",
             get(handlers::list_processes).post(handlers::create_process),
