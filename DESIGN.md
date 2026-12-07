@@ -217,7 +217,7 @@ sequenceDiagram
     BFF->>AGT: delegated token (owner identity)
     AGT->>AUTH: authorize serv8:agent:binding:promote + role check
     AUTH-->>AGT: allow (owner of this process)
-    AGT->>AGT: validate transition (one step; evidence required)
+    AGT->>AGT: validate transition (one step, evidence required)
     alt evidence missing or jump attempted
         AGT-->>BFF: 422 invalid_transition
     else valid
