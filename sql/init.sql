@@ -223,7 +223,7 @@ CREATE POLICY gate_decisions_dml ON agent.gate_decisions
 -- ---------------------------------------------------------------------------
 -- Seeds: the fourteen FitSM process codes and the risk-class vocabulary.
 -- Idempotent upserts, so re-running the migration converges (design
--- section 3, S8-V-08). The seeds are PLATFORM VOCABULARY: every environment
+-- section 3). The seeds are PLATFORM VOCABULARY: every environment
 -- speaks the same fourteen process codes and the same risk classes, because
 -- they are the vertical's own model, not tenant data. They are therefore
 -- written for the system environment AND fanned out to every environment that
